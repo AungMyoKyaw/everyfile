@@ -6,17 +6,20 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 Image(systemName: "magnifyingglass.circle.fill")
                     .font(.system(size: 40))
                     .foregroundStyle(Color.accentColor)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Welcome to EveryFile")
                         .font(.title2.bold())
-                    Text("Instant Voidtools Everything–style file search, native for macOS.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Instant Voidtools Everything–style fuzzy file search, native for macOS.")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Button {
                     appState.showOnboarding = false
                     onDismiss()
@@ -34,12 +37,14 @@ struct OnboardingView: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Choose Folders or Drives to Index")
                     .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("EveryFile runs inside the macOS App Sandbox with zero network access. Grant access to your Home folder, projects, external drives, or any volume you want to search instantly.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Choose Folder or Drive…") {
                         appState.addSandboxedFolder()
@@ -54,14 +59,16 @@ struct OnboardingView: View {
                         onDismiss()
                     }
                 }
+                .padding(.top, 2)
             }
 
             Divider()
 
             AuthorFollowCard()
         }
-        .padding(22)
-        .frame(width: 480)
+        .padding(24)
+        .frame(width: 520)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -70,9 +77,11 @@ struct AuthorFollowCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("100% Free Forever — Zero Telemetry")
                 .font(.subheadline.bold())
+                .fixedSize(horizontal: false, vertical: true)
             Text("No paywalls, no trials, no background network calls. If EveryFile saves you time, follow Aung Myo Kyaw:")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {
                 Link("Follow on GitHub", destination: AppState.githubURL)
                     .buttonStyle(.bordered)
@@ -80,7 +89,7 @@ struct AuthorFollowCard: View {
                     .buttonStyle(.bordered)
             }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
     }
@@ -97,9 +106,11 @@ struct AboutEveryFileView: View {
             Text("Version 1.0.0 • Native Swift 6 + AppKit (Sandboxed)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             AuthorFollowCard()
         }
-        .padding(22)
-        .frame(width: 380)
+        .padding(24)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

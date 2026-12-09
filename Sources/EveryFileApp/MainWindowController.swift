@@ -134,14 +134,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             existing.makeKeyAndOrderFront(nil)
             return
         }
+        let hostingView = NSHostingView(rootView: AboutEveryFileView())
+        hostingView.sizingOptions = [.intrinsicContentSize]
+        let fitSize = hostingView.fittingSize
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 280),
+            contentRect: NSRect(origin: .zero, size: fitSize),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         win.title = "About EveryFile"
-        win.contentView = NSHostingView(rootView: AboutEveryFileView())
+        win.contentView = hostingView
+        win.setContentSize(fitSize)
         win.center()
         win.isReleasedWhenClosed = false
         aboutWindow = win
@@ -188,7 +192,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func presentOnboardingIfNeeded() {
         guard appState.showOnboarding, let hostWindow = window else { return }
         let sheet = DismissableSheetWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 420),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -198,10 +202,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let hostWindow, let sheet else { return }
             hostWindow.endSheet(sheet)
         }
-        sheet.contentView = NSHostingView(rootView: OnboardingView(appState: appState) { [weak hostWindow, weak sheet] in
+        let hostingView = NSHostingView(rootView: OnboardingView(appState: appState) { [weak hostWindow, weak sheet] in
             guard let hostWindow, let sheet else { return }
             hostWindow.endSheet(sheet)
         })
+        hostingView.sizingOptions = [.intrinsicContentSize]
+        sheet.contentView = hostingView
+        hostingView.layoutSubtreeIfNeeded()
+        sheet.setContentSize(hostingView.fittingSize)
         hostWindow.beginSheet(sheet)
     }
 

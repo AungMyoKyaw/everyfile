@@ -49,7 +49,7 @@ final class QuickFindHUDController: NSObject, NSWindowDelegate {
     func show() {
         if panel == nil {
             let p = QuickFindPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+                contentRect: NSRect(x: 0, y: 0, width: 680, height: 440),
                 styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
@@ -159,9 +159,10 @@ struct QuickFindHUDView: View {
                 Image(systemName: "bolt.circle.fill")
                     .font(.title2)
                     .foregroundStyle(.blue)
-                TextField("EveryFile Quick-Find (Everything 1.5 syntax)…", text: $model.query)
+                TextField("Fuzzy quick-find… (e.g. qfhud, ext:swift)", text: $model.query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 18, weight: .regular))
+                    .font(.system(size: 17, weight: .regular))
+                    .frame(minWidth: 0, maxWidth: .infinity)
                     .focused($isFocused)
                     .onSubmit {
                         model.openSelected(reveal: false)
@@ -180,6 +181,9 @@ struct QuickFindHUDView: View {
                 Text(String(format: "%.1f ms", model.elapsedMs))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
@@ -212,17 +216,18 @@ struct QuickFindHUDView: View {
                                 Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
                                     .foregroundStyle(entry.isDirectory ? .blue : .secondary)
                                     .frame(width: 18)
-                                VStack(alignment: .leading, spacing: 1) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(entry.name)
                                         .font(.system(size: 13, weight: .medium))
                                         .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Text(entry.parentPath)
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.head)
                                 }
-                                Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 if entry.isDatalessCloud {
                                     Image(systemName: "icloud")
                                         .font(.caption)
@@ -251,20 +256,24 @@ struct QuickFindHUDView: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
                 Text("↩ Open  ·  ⇥ Full Table  ·  ⎋ Close")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 8)
                 Button("Close", role: .cancel, action: onDismiss)
                     .controlSize(.small)
+                    .fixedSize()
                 Button("Open in Table") {
                     onExpand(model.query)
                 }
                 .controlSize(.small)
+                .fixedSize()
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
         }
         .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14))
         .overlay(

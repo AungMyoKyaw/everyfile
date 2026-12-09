@@ -81,6 +81,7 @@ public final class QueryEvaluator: Sendable {
         var ops: [CompiledOp] = []
         var childIndices: [Int] = []
         var pinned: [PinnedBytes] = []
+        var fuzzyNeedles: [UnsafeBufferPointer<UInt8>] = []
         var rootIndex: Int = 0
     }
 
@@ -222,11 +223,17 @@ public final class QueryEvaluator: Sendable {
             combined.append(contentsOf: chunk)
         }
 
-        if combined.count > 1 && combined.count <= 50_000 {
-            sortMatches(&combined, arena: arena, sort: sort)
-        } else if combined.count > 50_000 {
-            if sort.column != .name || !sort.ascending {
-                sortMatches(&combined, arena: arena, sort: sort)
+        withExtendedLifetime(program) {
+            if combined.count > 1 && combined.count <= 50_000 {
+                if !program.fuzzyNeedles.isEmpty && sort.column == .name && sort.ascending {
+                    sortFuzzyMatches(&combined, needles: program.fuzzyNeedles, arena: arena, foldersFirst: sort.foldersFirst)
+                } else {
+                    sortMatches(&combined, arena: arena, sort: sort)
+                }
+            } else if combined.count > 50_000 {
+                if sort.column != .name || !sort.ascending {
+                    sortMatches(&combined, arena: arena, sort: sort)
+                }
             }
         }
 
@@ -243,24 +250,25 @@ public final class QueryEvaluator: Sendable {
         _ node: QueryNode,
         into program: CompiledProgram,
         arena: FileIndexArena,
-        options: GlobalSearchOptions
+        options: GlobalSearchOptions,
+        negated: Bool = false
     ) -> Int {
         switch node {
         case .all:
             program.ops.append(.all)
             return program.ops.count - 1
         case .not(let inner):
-            let childIdx = compile(inner, into: program, arena: arena, options: options)
+            let childIdx = compile(inner, into: program, arena: arena, options: options, negated: !negated)
             program.ops.append(.not(childIdx))
             return program.ops.count - 1
         case .and(let children):
-            let ids = children.map { compile($0, into: program, arena: arena, options: options) }
+            let ids = children.map { compile($0, into: program, arena: arena, options: options, negated: negated) }
             let start = program.childIndices.count
             program.childIndices.append(contentsOf: ids)
             program.ops.append(.and(start: start, count: ids.count))
             return program.ops.count - 1
         case .or(let children):
-            let ids = children.map { compile($0, into: program, arena: arena, options: options) }
+            let ids = children.map { compile($0, into: program, arena: arena, options: options, negated: negated) }
             let start = program.childIndices.count
             program.childIndices.append(contentsOf: ids)
             program.ops.append(.or(start: start, count: ids.count))
@@ -337,10 +345,22 @@ public final class QueryEvaluator: Sendable {
             program.pinned.append(pinned)
             let roPtr = UnsafeBufferPointer(start: UnsafePointer(pinned.ptr.baseAddress), count: pinned.ptr.count)
 
-            if isFuzzy {
-                program.ops.append(.fuzzy(ptr: roPtr, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
-            } else if text.contains("*") || text.contains("?") {
+            if (text.contains("*") || text.contains("?")) && mods.fuzzy != true {
                 program.ops.append(.wildcard(ptr: roPtr, caseSensitive: caseSensitive, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
+            } else if wholeWord && mods.fuzzy != true {
+                program.ops.append(.substring(
+                    ptr: roPtr,
+                    caseSensitive: caseSensitive,
+                    matchPath: matchPath,
+                    wholeWord: true,
+                    foldersOnly: mods.foldersOnly,
+                    filesOnly: mods.filesOnly
+                ))
+            } else if isFuzzy {
+                if !negated {
+                    program.fuzzyNeedles.append(roPtr)
+                }
+                program.ops.append(.fuzzy(ptr: roPtr, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
             } else {
                 program.ops.append(.substring(
                     ptr: roPtr,
@@ -584,20 +604,176 @@ public final class QueryEvaluator: Sendable {
         return pi == pLen
     }
 
+    @inline(__always)
     private static func matchesFuzzy(
         haystack: UnsafeBufferPointer<UInt8>,
         needle: UnsafeBufferPointer<UInt8>
     ) -> Bool {
-        guard !needle.isEmpty else { return true }
-        var ni = 0
         let nLen = needle.count
-        for b in haystack {
-            if asciiLower(b) == needle[ni] {
-                ni += 1
-                if ni == nLen { return true }
+        if nLen == 0 { return true }
+        let hLen = haystack.count
+        if nLen > hLen { return false }
+
+        let first = needle[0]
+        let firstUpper: UInt8 = (first >= 97 && first <= 122) ? (first &- 32) : first
+        let maxStart = hLen - nLen
+        var hi = 0
+        while hi <= maxStart {
+            let hb = haystack[hi]
+            if hb == first || hb == firstUpper {
+                if nLen == 1 { return true }
+                var ni = 1
+                var cur = hi + 1
+                while cur < hLen {
+                    if asciiLower(haystack[cur]) == needle[ni] {
+                        ni += 1
+                        if ni == nLen { return true }
+                    }
+                    if (hLen - cur - 1) < (nLen - ni) { return false }
+                    cur += 1
+                }
+                return false
             }
+            hi += 1
         }
         return false
+    }
+
+    @inline(__always)
+    private static func isBoundaryByte(_ b: UInt8) -> Bool {
+        b == 95 || b == 45 || b == 46 || b == 32 || b == 47 || b == 43 // _ - . space / +
+    }
+
+    /// Zero-allocation fzf/Raycast-style relevance scorer over raw UTF-8 bytes.
+    /// Higher score = better match (exact > prefix > contiguous substring > CamelCase/word-boundary > tight subsequence).
+    private static func fuzzyScore(
+        haystack: UnsafeBufferPointer<UInt8>,
+        needle: UnsafeBufferPointer<UInt8>
+    ) -> Int32 {
+        let nLen = needle.count
+        let hLen = haystack.count
+        guard nLen > 0, nLen <= hLen else { return 0 }
+
+        // 1. Exact case-insensitive match
+        if nLen == hLen {
+            var exact = true
+            for i in 0..<nLen where asciiLower(haystack[i]) != needle[i] {
+                exact = false
+                break
+            }
+            if exact { return 10_000 }
+        }
+
+        // 2. Prefix match
+        var isPrefix = true
+        for i in 0..<nLen where asciiLower(haystack[i]) != needle[i] {
+            isPrefix = false
+            break
+        }
+        if isPrefix {
+            return 5_000
+        }
+
+        // 3. Contiguous substring match
+        if containsBytes(haystack: haystack, needle: needle, caseSensitive: false, wholeWord: false) {
+            return Int32(2_500 - min(hLen - nLen, 500))
+        }
+
+        // 4. Subsequence match with start-position, CamelCase, boundary, and consecutive-run bonuses
+        var score: Int32 = 0
+        var ni = 0
+        var firstMatch = -1
+        var lastMatch = -2
+        var consecutive: Int32 = 0
+
+        for hi in 0..<hLen {
+            let hb = haystack[hi]
+            if asciiLower(hb) == needle[ni] {
+                if firstMatch < 0 {
+                    firstMatch = hi
+                    score &-= Int32(min(hi * 4, 120))
+                }
+                score &+= 10
+                if hi == lastMatch + 1 {
+                    consecutive &+= 1
+                    score &+= 35 &+ (consecutive * 10)
+                } else {
+                    consecutive = 0
+                    if lastMatch >= 0 {
+                        score &-= Int32(min((hi - lastMatch - 1) * 3, 40))
+                    }
+                }
+                if hi == 0 {
+                    score &+= 80
+                } else {
+                    let prev = haystack[hi - 1]
+                    if isBoundaryByte(prev) {
+                        score &+= 35
+                    } else if (hb >= 65 && hb <= 90) && (prev >= 97 && prev <= 122) {
+                        // CamelCase boundary (e.g. QuickFindHUD)
+                        score &+= 50
+                    }
+                }
+                lastMatch = hi
+                ni += 1
+                if ni == nLen { break }
+            }
+        }
+        guard ni == nLen else { return 0 }
+        score &-= Int32(min(hLen, 200))
+        return score
+    }
+
+    private func sortFuzzyMatches(
+        _ ids: inout [UInt32],
+        needles: [UnsafeBufferPointer<UInt8>],
+        arena: FileIndexArena,
+        foldersFirst: Bool
+    ) {
+        let count = ids.count
+        var scored = [(id: UInt32, score: Int32)]()
+        scored.reserveCapacity(count)
+
+        arena.nameBytes.withUnsafeBufferPointer { fullNames in
+            arena.nameOffsets.withUnsafeBufferPointer { offsets in
+                for id in ids {
+                    let idx = Int(id)
+                    let off = Int(offsets[idx])
+                    let len = Int(offsets[idx + 1] &- offsets[idx])
+                    let hay = UnsafeBufferPointer(start: fullNames.baseAddress?.advanced(by: off), count: len)
+                    var total: Int32 = 0
+                    for needle in needles {
+                        total &+= Self.fuzzyScore(haystack: hay, needle: needle)
+                    }
+                    scored.append((id: id, score: total))
+                }
+
+                arena.flags.withUnsafeBufferPointer { flags in
+                    let dirBit = EntryFlags.isDirectory.rawValue
+                    scored.sort { a, b in
+                        if a.score != b.score { return a.score > b.score }
+                        let ia = Int(a.id)
+                        let ib = Int(b.id)
+                        if foldersFirst {
+                            let da = (flags[ia] & dirBit) != 0
+                            let db = (flags[ib] & dirBit) != 0
+                            if da != db { return da }
+                        }
+                        let offA = Int(offsets[ia])
+                        let lenA = Int(offsets[ia + 1] &- offsets[ia])
+                        let offB = Int(offsets[ib])
+                        let lenB = Int(offsets[ib + 1] &- offsets[ib])
+                        let ba = UnsafeBufferPointer(start: fullNames.baseAddress?.advanced(by: offA), count: lenA)
+                        let bb = UnsafeBufferPointer(start: fullNames.baseAddress?.advanced(by: offB), count: lenB)
+                        return NaturalSort.compareUTF8(ba, bb) < 0
+                    }
+                }
+            }
+        }
+
+        for i in 0..<count {
+            ids[i] = scored[i].id
+        }
     }
 
     private func sortMatches(_ ids: inout [UInt32], arena: FileIndexArena, sort: SortSpec) {

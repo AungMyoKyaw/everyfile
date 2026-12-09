@@ -170,6 +170,10 @@ public struct QueryParser: Sendable {
             break
         }
 
+        let wasQuoted = remainder.count >= 2 && remainder.hasPrefix("\"") && remainder.hasSuffix("\"")
+        if wasQuoted && modifiers.fuzzy == nil {
+            modifiers.fuzzy = false
+        }
         let cleanText = stripQuotes(remainder)
         let node: QueryNode = .term(text: cleanText, modifiers: modifiers)
         return isNegated ? .not(node) : node

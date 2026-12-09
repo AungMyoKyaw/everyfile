@@ -15,7 +15,7 @@ struct SearchHeaderView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Search every file… (e.g. ext:swift !test size:>1mb)", text: $appState.queryText)
+                    TextField("Fuzzy search every file… (e.g. qfhud, ext:swift !test)", text: $appState.queryText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 14, design: .monospaced))
                         .focused($isSearchFocused)

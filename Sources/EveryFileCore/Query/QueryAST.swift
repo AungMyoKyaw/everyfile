@@ -44,7 +44,7 @@ public struct GlobalSearchOptions: Sendable, Hashable {
         regex: Bool = false,
         matchPath: Bool = false,
         wholeWord: Bool = false,
-        fuzzy: Bool = false,
+        fuzzy: Bool = true,
         includeOmitted: Bool = false
     ) {
         self.caseSensitive = caseSensitive

@@ -52,4 +52,30 @@ struct QueryEvaluatorTests {
         let fuzzy = evaluator.search(node: parser.parse("fuzzy:mvc.swift"), in: arena)
         #expect(fuzzy.matches.map { arena.name(of: $0) } == ["MainViewController.swift"])
     }
+
+    @Test("Default fuzzy search matches subsequences and ranks best hits first")
+    func defaultFuzzyAndRelevanceRanking() {
+        let arena = FileIndexArena(estimatedCapacity: 16)
+        let root = arena.appendEntry(name: "/src", parentId: -1, flags: [.isDirectory])
+        _ = arena.appendEntry(name: "a_very_long_unrelated_q_f_h_u_d_helper.swift", parentId: Int32(root))
+        _ = arena.appendEntry(name: "QuickFindHUDController.swift", parentId: Int32(root))
+        _ = arena.appendEntry(name: "qfhud.swift", parentId: Int32(root))
+        _ = arena.appendEntry(name: "qfhud", parentId: Int32(root))
+
+        let parser = QueryParser()
+        let evaluator = QueryEvaluator()
+
+        // Fuzzy is ON by default — no prefix needed
+        let res = evaluator.search(node: parser.parse("qfhud"), in: arena)
+        let names = res.matches.map { arena.name(of: $0) }
+        #expect(names.count == 4)
+        #expect(names[0] == "qfhud") // Exact match first
+        #expect(names[1] == "qfhud.swift") // Prefix match second
+        #expect(names[2] == "QuickFindHUDController.swift") // CamelCase boundary match third
+        #expect(names[3] == "a_very_long_unrelated_q_f_h_u_d_helper.swift") // Loose scattered match last
+
+        // Quoted string disables fuzzy for exact substring matching
+        let quoted = evaluator.search(node: parser.parse("\"qfhud\""), in: arena)
+        #expect(quoted.matches.count == 2)
+    }
 }
