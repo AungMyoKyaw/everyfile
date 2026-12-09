@@ -54,6 +54,7 @@ targets:
         NSHumanReadableCopyright: "Copyright © 2026 Aung Myo Kyaw. Free forever."
         NSHighResolutionCapable: true
         NSPrincipalClass: NSApplication
+        ITSAppUsesNonExemptEncryption: false
     entitlements:
       path: Resources/EveryFile.entitlements
       properties:
