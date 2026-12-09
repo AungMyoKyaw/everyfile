@@ -91,8 +91,7 @@ public final class FSEventsMonitor: @unchecked Sendable {
 
         let createFlags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagUseCFTypes |
-            kFSEventStreamCreateFlagFileEvents |
-            kFSEventStreamCreateFlagNoDefer
+            kFSEventStreamCreateFlagFileEvents
         )
 
         guard let stream = FSEventStreamCreate(
@@ -101,7 +100,7 @@ public final class FSEventsMonitor: @unchecked Sendable {
             &context,
             paths as CFArray,
             sinceEventId,
-            0.15,
+            1.0,
             createFlags
         ) else {
             return false

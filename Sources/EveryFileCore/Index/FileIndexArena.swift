@@ -25,6 +25,8 @@ public final class FileIndexArena: @unchecked Sendable {
     // Interned lowercase extension table (index 0 = "")
     public internal(set) var extensionTable: [String] = [""]
     private var extensionLookup: [String: UInt16] = ["": 0]
+    // Zero-allocation packed ASCII fast-path lookup for extensions <= 8 bytes (99.9% of all files)
+    private var fastExtLookup: [UInt64: UInt16] = [:]
 
     // Volume registry
     public internal(set) var volumes: [VolumeInfo] = []
@@ -193,14 +195,43 @@ public final class FileIndexArena: @unchecked Sendable {
     private func extractAndInternExtension(from buf: UnsafeBufferPointer<UInt8>, length: Int) -> UInt16 {
         guard length > 1 else { return 0 }
         var dotIdx = -1
-        for i in stride(from: length - 1, through: 1, by: -1) {
+        var i = length &- 1
+        while i >= 1 {
             if buf[i] == 46 { // '.'
                 dotIdx = i
                 break
             }
+            i &-= 1
         }
-        guard dotIdx > 0, dotIdx + 1 < length else { return 0 }
-        let extSlice = buf[(dotIdx + 1)..<length]
+        guard dotIdx > 0 else { return 0 }
+        let extStart = dotIdx &+ 1
+        let extLen = length &- extStart
+        guard extLen > 0 else { return 0 }
+
+        // Fast path: pack <= 8 ASCII bytes into UInt64 with zero String allocations
+        if extLen <= 8 {
+            var key: UInt64 = UInt64(extLen) << 56
+            var isASCII = true
+            var k = 0
+            while k < extLen {
+                var b = buf[extStart &+ k]
+                if b >= 128 { isASCII = false; break }
+                if b >= 65 && b <= 90 { b |= 32 }
+                key |= UInt64(b) << UInt64(k &* 8)
+                k &+= 1
+            }
+            if isASCII {
+                if let cached = fastExtLookup[key] {
+                    return cached
+                }
+                let extSlice = buf[extStart..<length]
+                let id = internExtension(String(decoding: extSlice, as: UTF8.self))
+                fastExtLookup[key] = id
+                return id
+            }
+        }
+
+        let extSlice = buf[extStart..<length]
         if let str = String(bytes: extSlice, encoding: .utf8) {
             return internExtension(str)
         }
@@ -307,8 +338,18 @@ public final class FileIndexArena: @unchecked Sendable {
     /// Rebuilds the internal extension lookup dictionary after binary snapshot deserialization.
     public func rebuildExtensionLookup() {
         extensionLookup.removeAll(keepingCapacity: true)
+        fastExtLookup.removeAll(keepingCapacity: true)
         for (idx, ext) in extensionTable.enumerated() {
-            extensionLookup[ext] = UInt16(idx)
+            let id = UInt16(idx)
+            extensionLookup[ext] = id
+            let bytes = Array(ext.utf8)
+            if !bytes.isEmpty && bytes.count <= 8 && bytes.allSatisfy({ $0 < 128 }) {
+                var key: UInt64 = UInt64(bytes.count) << 56
+                for (k, b) in bytes.enumerated() {
+                    key |= UInt64(b) << UInt64(k &* 8)
+                }
+                fastExtLookup[key] = id
+            }
         }
     }
 

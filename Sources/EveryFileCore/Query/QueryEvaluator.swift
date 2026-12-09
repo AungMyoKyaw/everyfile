@@ -285,6 +285,27 @@ public final class QueryEvaluator: Sendable {
         return SearchResponse(matches: combined, totalIndexed: count, elapsedMilliseconds: ms, wasCancelled: false)
     }
 
+    private static func estimatedCost(_ node: QueryNode) -> Int {
+        switch node {
+        case .all: return 0
+        case .function(let fn, _):
+            switch fn {
+            case .ext, .size, .dateModified, .dateCreated, .length, .dupe: return 1
+            case .depth, .parent: return 3
+            case .width, .height, .duration: return 6
+            case .content: return 10
+            }
+        case .term(let text, let mods):
+            if text.isEmpty { return 1 }
+            if mods.regex == true { return 7 }
+            if mods.matchPath == true { return 5 }
+            return 4
+        case .not(let inner): return estimatedCost(inner) + 1
+        case .or: return 6
+        case .and: return 5
+        }
+    }
+
     private func compile(
         _ node: QueryNode,
         into program: CompiledProgram,
@@ -301,7 +322,9 @@ public final class QueryEvaluator: Sendable {
             program.ops.append(.not(childIdx))
             return program.ops.count - 1
         case .and(let children):
-            let ids = children.map { compile($0, into: program, arena: arena, options: options, negated: negated) }
+            // Reorder AND predicates cheapest-first (O(1) ext/size/date checks before O(N) byte/regex/content scans)
+            let ordered = children.sorted { Self.estimatedCost($0) < Self.estimatedCost($1) }
+            let ids = ordered.map { compile($0, into: program, arena: arena, options: options, negated: negated) }
             let start = program.childIndices.count
             program.childIndices.append(contentsOf: ids)
             program.ops.append(.and(start: start, count: ids.count))
