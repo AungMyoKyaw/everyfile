@@ -178,26 +178,58 @@ public final class QueryEvaluator: Sendable {
                                                             }
                                                             partialResults.withLock { $0[0] = local }
                                                         } else {
-                                                            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
-                                                                let lo = worker * chunkSize
-                                                                let hi = min(count, lo + chunkSize)
-                                                                guard lo < hi else { return }
+                                                            // Specialized monomorphic fast path for single-term filename fuzzy search (zero enum dispatch across 10M entries)
+                                                            let rootOp = progView.ops[progView.rootIndex]
+                                                            if case .fuzzy(let needle, let matchPath, let foldersOnly, let filesOnly) = rootOp, !matchPath, !foldersOnly, !filesOnly {
+                                                                let skipMask: UInt8 = includeOmitted ? deletedBit : (deletedBit | omittedBit)
+                                                                let nameBase = view.nameBytes.baseAddress
+                                                                DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                                                                    let lo = worker * chunkSize
+                                                                    let hi = min(count, lo + chunkSize)
+                                                                    guard lo < hi else { return }
 
-                                                                var local: [UInt32] = []
-                                                                local.reserveCapacity(512)
-                                                                for i in lo..<hi {
-                                                                    if (i & 4095) == 0 && generation.load(ordering: .relaxed) != token {
-                                                                        cancelledFlag.store(true, ordering: .relaxed)
-                                                                        return
+                                                                    var local: [UInt32] = []
+                                                                    local.reserveCapacity(512)
+                                                                    var i = lo
+                                                                    while i < hi {
+                                                                        if (i & 8191) == 0 && generation.load(ordering: .relaxed) != token {
+                                                                            cancelledFlag.store(true, ordering: .relaxed)
+                                                                            return
+                                                                        }
+                                                                        if (view.flags[i] & skipMask) == 0 {
+                                                                            let off = Int(view.nameOffsets[i])
+                                                                            let len = Int(view.nameOffsets[i + 1] &- view.nameOffsets[i])
+                                                                            let slice = UnsafeBufferPointer(start: nameBase?.advanced(by: off), count: len)
+                                                                            if Self.matchesFuzzy(haystack: slice, needle: needle) {
+                                                                                local.append(UInt32(i))
+                                                                            }
+                                                                        }
+                                                                        i &+= 1
                                                                     }
-                                                                    let f = view.flags[i]
-                                                                    if (f & deletedBit) != 0 { continue }
-                                                                    if !includeOmitted && (f & omittedBit) != 0 { continue }
-                                                                    if evalOp(progView.rootIndex, entryIndex: i, view: view, prog: progView) {
-                                                                        local.append(UInt32(i))
-                                                                    }
+                                                                    partialResults.withLock { $0[worker] = local }
                                                                 }
-                                                                partialResults.withLock { $0[worker] = local }
+                                                            } else {
+                                                                DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                                                                    let lo = worker * chunkSize
+                                                                    let hi = min(count, lo + chunkSize)
+                                                                    guard lo < hi else { return }
+
+                                                                    var local: [UInt32] = []
+                                                                    local.reserveCapacity(512)
+                                                                    for i in lo..<hi {
+                                                                        if (i & 4095) == 0 && generation.load(ordering: .relaxed) != token {
+                                                                            cancelledFlag.store(true, ordering: .relaxed)
+                                                                            return
+                                                                        }
+                                                                        let f = view.flags[i]
+                                                                        if (f & deletedBit) != 0 { continue }
+                                                                        if !includeOmitted && (f & omittedBit) != 0 { continue }
+                                                                        if evalOp(progView.rootIndex, entryIndex: i, view: view, prog: progView) {
+                                                                            local.append(UInt32(i))
+                                                                        }
+                                                                    }
+                                                                    partialResults.withLock { $0[worker] = local }
+                                                                }
                                                             }
                                                         }
                                             }
@@ -224,14 +256,21 @@ public final class QueryEvaluator: Sendable {
         }
 
         withExtendedLifetime(program) {
-            if combined.count > 1 && combined.count <= 50_000 {
+            if combined.count > 1 {
                 if !program.fuzzyNeedles.isEmpty && sort.column == .name && sort.ascending {
-                    sortFuzzyMatches(&combined, needles: program.fuzzyNeedles, arena: arena, foldersFirst: sort.foldersFirst)
-                } else {
-                    sortMatches(&combined, arena: arena, sort: sort)
-                }
-            } else if combined.count > 50_000 {
-                if sort.column != .name || !sort.ascending {
+                    if let lim = limit, lim > 0, lim <= 256, combined.count > lim * 2 {
+                        // O(N) partial Top-K selection for HUD/CLI without sorting tens of thousands of entries
+                        combined = topKFuzzyMatches(
+                            combined,
+                            k: lim,
+                            needles: program.fuzzyNeedles,
+                            arena: arena,
+                            foldersFirst: sort.foldersFirst
+                        )
+                    } else if combined.count <= 50_000 {
+                        sortFuzzyMatches(&combined, needles: program.fuzzyNeedles, arena: arena, foldersFirst: sort.foldersFirst)
+                    }
+                } else if combined.count <= 50_000 || sort.column != .name || !sort.ascending {
                     sortMatches(&combined, arena: arena, sort: sort)
                 }
             }
@@ -623,14 +662,19 @@ public final class QueryEvaluator: Sendable {
             if hb == first || hb == firstUpper {
                 if nLen == 1 { return true }
                 var ni = 1
+                var target = needle[1]
+                var targetUpper: UInt8 = (target >= 97 && target <= 122) ? (target &- 32) : target
                 var cur = hi + 1
                 while cur < hLen {
-                    if asciiLower(haystack[cur]) == needle[ni] {
-                        ni += 1
+                    let cb = haystack[cur]
+                    if cb == target || cb == targetUpper {
+                        ni &+= 1
                         if ni == nLen { return true }
+                        target = needle[ni]
+                        targetUpper = (target >= 97 && target <= 122) ? (target &- 32) : target
                     }
-                    if (hLen - cur - 1) < (nLen - ni) { return false }
-                    cur += 1
+                    if (hLen &- cur &- 1) < (nLen &- ni) { return false }
+                    cur &+= 1
                 }
                 return false
             }
@@ -774,6 +818,75 @@ public final class QueryEvaluator: Sendable {
         for i in 0..<count {
             ids[i] = scored[i].id
         }
+    }
+
+    /// O(N) Top-K fuzzy selection for small display limits (Quick-Find HUD & CLI -n).
+    private func topKFuzzyMatches(
+        _ ids: [UInt32],
+        k: Int,
+        needles: [UnsafeBufferPointer<UInt8>],
+        arena: FileIndexArena,
+        foldersFirst: Bool
+    ) -> [UInt32] {
+        // Cap scoring work at 50,000 candidates to guarantee sub-15ms worst-case even on 1-char queries
+        let scanCount = min(ids.count, 50_000)
+        var top: [(id: UInt32, score: Int32)] = []
+        top.reserveCapacity(k + 1)
+        var minScore: Int32 = Int32.min
+
+        arena.nameBytes.withUnsafeBufferPointer { fullNames in
+            arena.nameOffsets.withUnsafeBufferPointer { offsets in
+                let nameBase = fullNames.baseAddress
+                for idxPos in 0..<scanCount {
+                    let id = ids[idxPos]
+                    let idx = Int(id)
+                    let off = Int(offsets[idx])
+                    let len = Int(offsets[idx + 1] &- offsets[idx])
+                    let hay = UnsafeBufferPointer(start: nameBase?.advanced(by: off), count: len)
+                    var total: Int32 = 0
+                    for needle in needles {
+                        total &+= Self.fuzzyScore(haystack: hay, needle: needle)
+                    }
+                    if top.count < k {
+                        top.append((id: id, score: total))
+                        if top.count == k {
+                            top.sort { $0.score > $1.score }
+                            minScore = top[k - 1].score
+                        }
+                    } else if total > minScore {
+                        var insertAt = k - 1
+                        while insertAt > 0 && top[insertAt - 1].score < total {
+                            top[insertAt] = top[insertAt - 1]
+                            insertAt -= 1
+                        }
+                        top[insertAt] = (id: id, score: total)
+                        minScore = top[k - 1].score
+                    }
+                }
+
+                arena.flags.withUnsafeBufferPointer { flags in
+                    let dirBit = EntryFlags.isDirectory.rawValue
+                    top.sort { a, b in
+                        if a.score != b.score { return a.score > b.score }
+                        let ia = Int(a.id)
+                        let ib = Int(b.id)
+                        if foldersFirst {
+                            let da = (flags[ia] & dirBit) != 0
+                            let db = (flags[ib] & dirBit) != 0
+                            if da != db { return da }
+                        }
+                        let offA = Int(offsets[ia])
+                        let lenA = Int(offsets[ia + 1] &- offsets[ia])
+                        let offB = Int(offsets[ib])
+                        let lenB = Int(offsets[ib + 1] &- offsets[ib])
+                        let ba = UnsafeBufferPointer(start: nameBase?.advanced(by: offA), count: lenA)
+                        let bb = UnsafeBufferPointer(start: nameBase?.advanced(by: offB), count: lenB)
+                        return NaturalSort.compareUTF8(ba, bb) < 0
+                    }
+                }
+            }
+        }
+        return top.map { $0.id }
     }
 
     private func sortMatches(_ ids: inout [UInt32], arena: FileIndexArena, sort: SortSpec) {

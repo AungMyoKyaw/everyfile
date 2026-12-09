@@ -11,6 +11,8 @@ final class ResultsTableViewController: NSViewController, NSTableViewDataSource,
     private let tableView = NSTableView()
 
     private var iconCache: [String: NSImage] = [:]
+    private var rowCache: [UInt32: ResolvedEntry] = [:]
+    private var dateStringCache: [Int64: String] = [:]
     private let folderIcon: NSImage = {
         let img = NSWorkspace.shared.icon(for: .folder)
         img.size = NSSize(width: 16, height: 16)
@@ -49,6 +51,7 @@ final class ResultsTableViewController: NSViewController, NSTableViewDataSource,
 
         tableView.style = .plain
         tableView.usesAlternatingRowBackgroundColors = true
+        tableView.usesAutomaticRowHeights = false
         tableView.rowHeight = 22
         tableView.intercellSpacing = NSSize(width: 8, height: 2)
         tableView.allowsMultipleSelection = true
@@ -102,6 +105,7 @@ final class ResultsTableViewController: NSViewController, NSTableViewDataSource,
     }
 
     func reloadResults() {
+        rowCache.removeAll(keepingCapacity: true)
         tableView.reloadData()
         if !appState.matchedIDs.isEmpty {
             tableView.scrollRowToVisible(0)
@@ -138,9 +142,27 @@ final class ResultsTableViewController: NSViewController, NSTableViewDataSource,
 
     // MARK: - NSTableViewDelegate
 
+    private func cachedEntry(for entryId: UInt32) -> ResolvedEntry {
+        if let hit = rowCache[entryId] { return hit }
+        if rowCache.count >= 512 { rowCache.removeAll(keepingCapacity: true) }
+        let resolved = appState.indexManager.resolve(entryId)
+        rowCache[entryId] = resolved
+        return resolved
+    }
+
+    private func cachedDateString(epochSeconds: Int64) -> String {
+        guard epochSeconds > 0 else { return "—" }
+        let minuteKey = epochSeconds / 60
+        if let hit = dateStringCache[minuteKey] { return hit }
+        if dateStringCache.count >= 1024 { dateStringCache.removeAll(keepingCapacity: true) }
+        let formatted = dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(epochSeconds)))
+        dateStringCache[minuteKey] = formatted
+        return formatted
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard let colId = tableColumn?.identifier, row < appState.matchedIDs.count else { return nil }
-        let entry = appState.indexManager.resolve(appState.matchedIDs[row])
+        let entry = cachedEntry(for: appState.matchedIDs[row])
 
         if colId.rawValue == "name" {
             let cellId = NSUserInterfaceItemIdentifier("NameCell")
@@ -207,13 +229,9 @@ final class ResultsTableViewController: NSViewController, NSTableViewDataSource,
         case "size":
             cell.textField?.stringValue = entry.isDirectory ? "—" : byteFormatter.string(fromByteCount: Int64(entry.size))
         case "dateModified":
-            cell.textField?.stringValue = entry.dateModified > 0
-                ? dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(entry.dateModified)))
-                : "—"
+            cell.textField?.stringValue = cachedDateString(epochSeconds: entry.dateModified)
         case "dateCreated":
-            cell.textField?.stringValue = entry.dateCreated > 0
-                ? dateFormatter.string(from: Date(timeIntervalSince1970: TimeInterval(entry.dateCreated)))
-                : "—"
+            cell.textField?.stringValue = cachedDateString(epochSeconds: entry.dateCreated)
         case "fileExtension":
             cell.textField?.stringValue = entry.fileExtension
         default:

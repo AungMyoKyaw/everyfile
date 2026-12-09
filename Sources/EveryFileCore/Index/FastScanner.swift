@@ -40,7 +40,8 @@ public final class FastScanner: Sendable {
     }
 
     private struct ScannedChild {
-        let name: [UInt8]
+        let nameOffset: Int
+        let nameLength: Int
         let size: UInt64
         let dateModified: Int64
         let dateCreated: Int64
@@ -90,9 +91,13 @@ public final class FastScanner: Sendable {
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<config.maxConcurrency {
                 group.addTask {
-                    let bufferSize = 128 * 1024
+                    let bufferSize = 256 * 1024
                     let rawBuffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 8)
                     defer { rawBuffer.deallocate() }
+                    var nameScratch: [UInt8] = []
+                    nameScratch.reserveCapacity(16 * 1024)
+                    var children: [ScannedChild] = []
+                    children.reserveCapacity(256)
 
                     while true {
                         let nextItem: WorkItem? = state.withLock { s in
@@ -110,32 +115,51 @@ public final class FastScanner: Sendable {
                             continue
                         }
 
+                        let fd = open(item.path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
+                        if fd < 0 {
+                            let denied = (errno == EACCES || errno == EPERM)
+                            state.withLock { s in
+                                s.activeWorkers -= 1
+                                if denied { s.permissionDenied += 1 }
+                            }
+                            continue
+                        }
+
                         var dirStat = stat()
-                        let alreadyVisited: Bool
-                        if lstat(item.path, &dirStat) == 0 {
+                        var alreadyVisited = false
+                        if fstat(fd, &dirStat) == 0 {
                             let key = DirKey(dev: dirStat.st_dev, ino: dirStat.st_ino)
                             alreadyVisited = state.withLock { !$0.visitedDirs.insert(key).inserted }
-                        } else {
-                            alreadyVisited = false
                         }
                         if alreadyVisited {
+                            close(fd)
                             state.withLock { $0.activeWorkers -= 1 }
                             continue
                         }
 
-                        let (children, denied) = Self.readDirectoryBulk(
-                            path: item.path,
+                        nameScratch.removeAll(keepingCapacity: true)
+                        children.removeAll(keepingCapacity: true)
+                        Self.readDirectoryBulk(
+                            fd: fd,
                             buffer: rawBuffer,
-                            bufferSize: bufferSize
+                            bufferSize: bufferSize,
+                            nameScratch: &nameScratch,
+                            results: &children
                         )
+                        close(fd)
+                        let denied = false
 
                         var subdirs: [WorkItem] = []
                         if !children.isEmpty {
-                            arenaLock.withLock { _ in
-                                for child in children {
-                                    let childId = child.name.withUnsafeBufferPointer { buf in
-                                        arena.appendEntry(
-                                            nameUTF8: buf,
+                            nameScratch.withUnsafeBufferPointer { scratchPtr in
+                                arenaLock.withLock { _ in
+                                    for child in children {
+                                        let slice = UnsafeBufferPointer(
+                                            start: scratchPtr.baseAddress?.advanced(by: child.nameOffset),
+                                            count: child.nameLength
+                                        )
+                                        let childId = arena.appendEntry(
+                                            nameUTF8: slice,
                                             parentId: item.parentId,
                                             size: child.size,
                                             dateModified: child.dateModified,
@@ -143,21 +167,21 @@ public final class FastScanner: Sendable {
                                             flags: child.flags,
                                             volumeId: volumeId
                                         )
-                                    }
-                                    if child.isDir && !child.flags.contains(.isSymlink) {
-                                        let childName = String(decoding: child.name, as: UTF8.self)
-                                        let childPath = item.path == "/" ? "/" + childName : item.path + "/" + childName
-                                        if config.skipVirtualMounts && resolver.shouldSkipPath(childPath) {
-                                            continue
+                                        if child.isDir && !child.flags.contains(.isSymlink) {
+                                            let childName = String(decoding: slice, as: UTF8.self)
+                                            let childPath = item.path == "/" ? "/" + childName : item.path + "/" + childName
+                                            if config.skipVirtualMounts && resolver.shouldSkipPath(childPath) {
+                                                continue
+                                            }
+                                            if config.excludePaths.contains(childPath) {
+                                                continue
+                                            }
+                                            // Avoid re-entering /Volumes from root scan (external volumes are scanned separately)
+                                            if normalizedRoot == "/" && childPath == "/Volumes" {
+                                                continue
+                                            }
+                                            subdirs.append(WorkItem(path: childPath, parentId: Int32(childId)))
                                         }
-                                        if config.excludePaths.contains(childPath) {
-                                            continue
-                                        }
-                                        // Avoid re-entering /Volumes from root scan (external volumes are scanned separately)
-                                        if normalizedRoot == "/" && childPath == "/Volumes" {
-                                            continue
-                                        }
-                                        subdirs.append(WorkItem(path: childPath, parentId: Int32(childId)))
                                     }
                                 }
                             }
@@ -195,16 +219,12 @@ public final class FastScanner: Sendable {
     }
 
     private static func readDirectoryBulk(
-        path: String,
+        fd: Int32,
         buffer: UnsafeMutableRawPointer,
-        bufferSize: Int
-    ) -> ([ScannedChild], Bool) {
-        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NONBLOCK)
-        guard fd >= 0 else {
-            return ([], errno == EACCES || errno == EPERM)
-        }
-        defer { close(fd) }
-
+        bufferSize: Int,
+        nameScratch: inout [UInt8],
+        results: inout [ScannedChild]
+    ) {
         var attrList = attrlist()
         attrList.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attrList.commonattr =
@@ -215,9 +235,6 @@ public final class FastScanner: Sendable {
             UInt32(ATTR_CMN_MODTIME) |
             UInt32(ATTR_CMN_FLAGS)
         attrList.fileattr = UInt32(ATTR_FILE_DATALENGTH)
-
-        var results: [ScannedChild] = []
-        results.reserveCapacity(64)
 
         while true {
             let count = getattrlistbulk(fd, &attrList, buffer, bufferSize, UInt64(FSOPT_NOFOLLOW))
@@ -237,7 +254,10 @@ public final class FastScanner: Sendable {
                 let returned = ptr.loadUnaligned(as: attribute_set_t.self)
                 ptr = ptr.advanced(by: MemoryLayout<attribute_set_t>.size)
 
-                var nameBytes: [UInt8] = []
+                var nameOffset = 0
+                var nameLen = 0
+                var firstByte: UInt8 = 0
+                var secondByte: UInt8 = 0
                 if (returned.commonattr & UInt32(ATTR_CMN_NAME)) != 0 {
                     let refStart = ptr
                     let attrRef = ptr.loadUnaligned(as: attrreference_t.self)
@@ -249,13 +269,18 @@ public final class FastScanner: Sendable {
                             start: strPtr.assumingMemoryBound(to: UInt8.self),
                             count: rawLen
                         )
-                        // Strip trailing NUL byte(s)
                         var actualLen = rawLen
                         while actualLen > 0 && bufPtr[actualLen - 1] == 0 {
                             actualLen -= 1
                         }
                         if actualLen > 0 {
-                            nameBytes = Array(bufPtr.prefix(actualLen))
+                            firstByte = bufPtr[0]
+                            if actualLen > 1 { secondByte = bufPtr[1] }
+                            if !((actualLen == 1 && firstByte == 46) || (actualLen == 2 && firstByte == 46 && secondByte == 46)) {
+                                nameOffset = nameScratch.count
+                                nameLen = actualLen
+                                nameScratch.append(contentsOf: UnsafeBufferPointer(start: bufPtr.baseAddress, count: actualLen))
+                            }
                         }
                     }
                 }
@@ -295,18 +320,13 @@ public final class FastScanner: Sendable {
 
                 ptr = entryStart.advanced(by: entryLength)
 
-                guard !nameBytes.isEmpty else { continue }
-                // Skip "." and ".."
-                if (nameBytes.count == 1 && nameBytes[0] == 46) ||
-                   (nameBytes.count == 2 && nameBytes[0] == 46 && nameBytes[1] == 46) {
-                    continue
-                }
+                guard nameLen > 0 else { continue }
 
                 let isDir = (objType == VDIR.rawValue)
                 var flags: EntryFlags = []
                 if isDir { flags.insert(.isDirectory) }
                 if objType == VLNK.rawValue { flags.insert(.isSymlink) }
-                if nameBytes[0] == 46 || (bsdFlags & UInt32(UF_HIDDEN)) != 0 {
+                if firstByte == 46 || (bsdFlags & UInt32(UF_HIDDEN)) != 0 {
                     flags.insert(.isHidden)
                 }
                 if (bsdFlags & sfDatalessFlag) != 0 {
@@ -314,7 +334,8 @@ public final class FastScanner: Sendable {
                 }
 
                 results.append(ScannedChild(
-                    name: nameBytes,
+                    nameOffset: nameOffset,
+                    nameLength: nameLen,
                     size: fileSize,
                     dateModified: modTime,
                     dateCreated: crTime,
@@ -323,7 +344,5 @@ public final class FastScanner: Sendable {
                 ))
             }
         }
-
-        return (results, false)
     }
 }

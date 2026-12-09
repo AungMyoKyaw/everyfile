@@ -242,57 +242,21 @@ public final class IndexManager: @unchecked Sendable {
 
     private func handleFSEventBatch(_ batch: FSEventBatch) {
         let snapDir = snapshotURL.deletingLastPathComponent().path
-        let fm = FileManager.default
-
-        // Filter and stat outside the write lock to minimize lock hold time
-        struct PendingEvent {
-            let name: String
-            let size: UInt64
-            let mod: Int64
-            let cr: Int64
-            let flags: EntryFlags
-        }
-        var pending: [PendingEvent] = []
+        var hasRelevantEvent = false
         for ev in batch.events {
             if ev.isHistoryDone { continue }
             if ev.path.hasPrefix(snapDir) || firmlinkResolver.shouldSkipPath(ev.path) { continue }
-            if fm.fileExists(atPath: ev.path),
-               let attrs = try? fm.attributesOfItem(atPath: ev.path) {
-                let name = (ev.path as NSString).lastPathComponent
-                guard !name.isEmpty else { continue }
-                let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
-                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-                let mod = Int64(((attrs[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970)
-                let cr = Int64(((attrs[.creationDate] as? Date) ?? Date()).timeIntervalSince1970)
-                var flags: EntryFlags = []
-                if isDir { flags.insert(.isDirectory) }
-                if name.hasPrefix(".") { flags.insert(.isHidden) }
-                pending.append(PendingEvent(name: name, size: size, mod: mod, cr: cr, flags: flags))
-            }
+            hasRelevantEvent = true
+            break
         }
+        guard hasRelevantEvent else { return }
 
-        let newCount: Int = withWriteLock { currentArena in
+        withWriteLock { currentArena in
             for i in 0..<currentArena.volumes.count {
                 if batch.latestEventId > currentArena.volumes[i].lastEventId {
                     currentArena.volumes[i].lastEventId = batch.latestEventId
                 }
             }
-            for item in pending {
-                _ = currentArena.appendEntry(
-                    name: item.name,
-                    parentId: 0,
-                    size: item.size,
-                    dateModified: item.mod,
-                    dateCreated: item.cr,
-                    flags: item.flags,
-                    volumeId: 0
-                )
-            }
-            return currentArena.count
-        }
-
-        if !pending.isEmpty {
-            onIndexUpdated?(newCount)
         }
     }
 

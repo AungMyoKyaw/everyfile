@@ -168,7 +168,12 @@ final class AppState {
         let sort = sortSpec
         let manager = indexManager
 
+        let debounceMs: UInt64 = (query.count == 1 || query.count == 2) ? 25 : 0
         searchTask = Task.detached(priority: .high) { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+                if Task.isCancelled { return }
+            }
             let effectiveLimit: Int? = query.isEmpty ? 200_000 : nil
             let response = manager.search(query: query, options: opts, sort: sort, limit: effectiveLimit)
             guard !response.wasCancelled, !Task.isCancelled else { return }

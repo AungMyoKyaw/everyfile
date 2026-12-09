@@ -37,8 +37,10 @@ targets:
       configs:
         Release:
           ENABLE_HARDENED_RUNTIME: YES
+          SWIFT_COMPILATION_MODE: wholemodule
       base:
         PRODUCT_NAME: EveryFile
+        ENABLE_APP_INTENTS_METADATA_GENERATION: NO
         PRODUCT_BUNDLE_IDENTIFIER: com.aungmyokyaw.everyfile
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         COMBINE_HIDPI_IMAGES: YES
