@@ -180,10 +180,11 @@ public final class QueryEvaluator: Sendable {
                                                         } else {
                                                             // Specialized monomorphic fast path for single-term filename fuzzy search (zero enum dispatch across 10M entries)
                                                             let rootOp = progView.ops[progView.rootIndex]
-                                                            if case .fuzzy(let needle, let matchPath, let foldersOnly, let filesOnly) = rootOp, !matchPath, !foldersOnly, !filesOnly {
+                                                            if case .fuzzy(_, let matchPath, let foldersOnly, let filesOnly) = rootOp, !matchPath, !foldersOnly, !filesOnly {
                                                                 let skipMask: UInt8 = includeOmitted ? deletedBit : (deletedBit | omittedBit)
-                                                                let nameBase = view.nameBytes.baseAddress
                                                                 DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                                                                    guard case .fuzzy(let needle, _, _, _) = progView.ops[progView.rootIndex] else { return }
+                                                                    let nameBase = view.nameBytes.baseAddress
                                                                     let lo = worker * chunkSize
                                                                     let hi = min(count, lo + chunkSize)
                                                                     guard lo < hi else { return }

@@ -75,7 +75,7 @@ public final class FastScanner: Sendable {
             let ino: ino_t
         }
 
-        struct SharedState {
+        struct SharedState: Sendable {
             var queue: [WorkItem]
             var visitedDirs: Set<DirKey> = []
             var activeWorkers: Int = 0
@@ -84,8 +84,14 @@ public final class FastScanner: Sendable {
             var lastReported: Int = 0
         }
 
-        let state = Mutex(SharedState(queue: [WorkItem(path: normalizedRoot, parentId: Int32(rootEntryId))]))
-        let arenaLock = Mutex<Void>(())
+        final class ScanCoordinator: Sendable {
+            let state: Mutex<SharedState>
+            let arenaLock = Mutex<Void>(())
+            init(initial: SharedState) {
+                self.state = Mutex(initial)
+            }
+        }
+        let coordinator = ScanCoordinator(initial: SharedState(queue: [WorkItem(path: normalizedRoot, parentId: Int32(rootEntryId))]))
         let resolver = self.firmlinkResolver
 
         await withTaskGroup(of: Void.self) { group in
@@ -100,7 +106,7 @@ public final class FastScanner: Sendable {
                     children.reserveCapacity(256)
 
                     while true {
-                        let nextItem: WorkItem? = state.withLock { s in
+                        let nextItem: WorkItem? = coordinator.state.withLock { s in
                             if let item = s.queue.popLast() {
                                 s.activeWorkers += 1
                                 return item
@@ -109,7 +115,7 @@ public final class FastScanner: Sendable {
                         }
 
                         guard let item = nextItem else {
-                            let isDone = state.withLock { $0.queue.isEmpty && $0.activeWorkers == 0 }
+                            let isDone = coordinator.state.withLock { $0.queue.isEmpty && $0.activeWorkers == 0 }
                             if isDone { break }
                             try? await Task.sleep(for: .milliseconds(1))
                             continue
@@ -118,7 +124,7 @@ public final class FastScanner: Sendable {
                         let fd = open(item.path, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
                         if fd < 0 {
                             let denied = (errno == EACCES || errno == EPERM)
-                            state.withLock { s in
+                            coordinator.state.withLock { s in
                                 s.activeWorkers -= 1
                                 if denied { s.permissionDenied += 1 }
                             }
@@ -129,11 +135,11 @@ public final class FastScanner: Sendable {
                         var alreadyVisited = false
                         if fstat(fd, &dirStat) == 0 {
                             let key = DirKey(dev: dirStat.st_dev, ino: dirStat.st_ino)
-                            alreadyVisited = state.withLock { !$0.visitedDirs.insert(key).inserted }
+                            alreadyVisited = coordinator.state.withLock { !$0.visitedDirs.insert(key).inserted }
                         }
                         if alreadyVisited {
                             close(fd)
-                            state.withLock { $0.activeWorkers -= 1 }
+                            coordinator.state.withLock { $0.activeWorkers -= 1 }
                             continue
                         }
 
@@ -152,7 +158,7 @@ public final class FastScanner: Sendable {
                         var subdirs: [WorkItem] = []
                         if !children.isEmpty {
                             nameScratch.withUnsafeBufferPointer { scratchPtr in
-                                arenaLock.withLock { _ in
+                                coordinator.arenaLock.withLock { _ in
                                     for child in children {
                                         let slice = UnsafeBufferPointer(
                                             start: scratchPtr.baseAddress?.advanced(by: child.nameOffset),
@@ -188,7 +194,7 @@ public final class FastScanner: Sendable {
                         }
 
                         var progressToEmit: Int? = nil
-                        state.withLock { s in
+                        coordinator.state.withLock { s in
                             s.activeWorkers -= 1
                             s.totalScanned += children.count
                             if denied { s.permissionDenied += 1 }
@@ -210,7 +216,7 @@ public final class FastScanner: Sendable {
 
         let elapsed = ContinuousClock.now - start
         let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-        let finalStats = state.withLock { ($0.totalScanned, $0.permissionDenied) }
+        let finalStats = coordinator.state.withLock { ($0.totalScanned, $0.permissionDenied) }
         return ScanStats(
             scannedCount: finalStats.0,
             elapsedSeconds: seconds,
