@@ -24,6 +24,11 @@ on:
         required: false
         default: true
         type: boolean
+      dry_run:
+        description: 'Dry run: export signed .pkg and DMG artifacts without uploading to App Store Connect or creating a GitHub Release'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -124,15 +129,23 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO
 
-      - name: Export & Upload to App Store Connect
+      - name: Export (Dry Run) or Upload to App Store Connect
+        env:
+          DRY_RUN: ${{ inputs.dry_run == true }}
         run: |
+          DESTINATION="upload"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            DESTINATION="export"
+            echo "==> DRY RUN: exporting signed .pkg locally without uploading to App Store Connect"
+          fi
+
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
               <key>destination</key>
-              <string>upload</string>
+              <string>${DESTINATION}</string>
               <key>method</key>
               <string>app-store-connect</string>
               <key>signingStyle</key>
@@ -151,6 +164,17 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_${ASC_KEY_ID}.p8" \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            ls -lh "$RUNNER_TEMP/export"
+          fi
+
+      - name: Upload Signed .pkg Artifact (Dry Run)
+        if: ${{ inputs.dry_run == true }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: EveryFile-${{ needs.verify.outputs.version }}-mas-pkg-dryrun
+          path: ${{ runner.temp }}/export/*.pkg
 
       - name: Clean Up API Key
         if: always()
@@ -186,7 +210,7 @@ jobs:
             dist/EveryFile-${{ needs.verify.outputs.version }}-universal.dmg.sha256
 
       - name: Publish GitHub Release
-        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true }}
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.verify.outputs.tag }}
