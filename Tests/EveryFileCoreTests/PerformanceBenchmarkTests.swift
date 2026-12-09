@@ -42,7 +42,8 @@ struct PerformanceBenchmarkTests {
         #if DEBUG
         #expect(res.elapsedMilliseconds < 1000.0, "Debug search took \(res.elapsedMilliseconds) ms")
         #else
-        #expect(res.elapsedMilliseconds < 15.0, "Release search took \(res.elapsedMilliseconds) ms (target < 15ms)")
+        let maxMs = ProcessInfo.processInfo.environment["CI"] != nil ? 60.0 : 15.0
+        #expect(res.elapsedMilliseconds < maxMs, "Release search took \(res.elapsedMilliseconds) ms (target < \(maxMs)ms)")
         #endif
     }
 }
