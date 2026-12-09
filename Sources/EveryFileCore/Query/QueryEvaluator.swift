@@ -1,0 +1,624 @@
+import Foundation
+import Synchronization
+
+/// Parallel multi-core query evaluator over `FileIndexArena` with generation-token cancellation.
+/// Zero-ARC hot loop: captures raw `UnsafeBufferPointer` views and pre-pinned needle buffers ONCE per search.
+public final class QueryEvaluator: Sendable {
+    private let generation = Atomic<UInt64>(0)
+
+    public init() {}
+
+    public func nextGeneration() -> UInt64 {
+        generation.wrappingAdd(1, ordering: .relaxed).newValue
+    }
+
+    public func currentGeneration() -> UInt64 {
+        generation.load(ordering: .relaxed)
+    }
+
+    private struct ArenaRawView: @unchecked Sendable {
+        let arena: FileIndexArena
+        let nameBytes: UnsafeBufferPointer<UInt8>
+        let foldedBytes: UnsafeBufferPointer<UInt8>
+        let nameOffsets: UnsafeBufferPointer<UInt32>
+        let nameLengths: UnsafeBufferPointer<UInt16>
+        let sizes: UnsafeBufferPointer<UInt64>
+        let datesModified: UnsafeBufferPointer<Int64>
+        let datesCreated: UnsafeBufferPointer<Int64>
+        let extensionIds: UnsafeBufferPointer<UInt16>
+        let flags: UnsafeBufferPointer<UInt16>
+    }
+
+    /// Reference-counted once outside the hot loop; owns pinned byte buffers so workers do zero ARC work.
+    private final class PinnedBytes: @unchecked Sendable {
+        let ptr: UnsafeMutableBufferPointer<UInt8>
+        init(_ bytes: [UInt8]) {
+            let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: max(1, bytes.count))
+            for i in 0..<bytes.count { buf[i] = bytes[i] }
+            self.ptr = UnsafeMutableBufferPointer(start: buf.baseAddress, count: bytes.count)
+        }
+        deinit {
+            ptr.deallocate()
+        }
+    }
+
+    private enum CompiledOp: @unchecked Sendable {
+        case all
+        case never
+        case not(Int) // index into ops array
+        case and(start: Int, count: Int)
+        case or(start: Int, count: Int)
+        case extSingle(UInt16, foldersOnly: Bool, filesOnly: Bool)
+        case extSet(Set<UInt16>, foldersOnly: Bool, filesOnly: Bool)
+        case size(NumericConstraint<UInt64>, foldersOnly: Bool, filesOnly: Bool)
+        case dateModified(NumericConstraint<Int64>, foldersOnly: Bool, filesOnly: Bool)
+        case dateCreated(NumericConstraint<Int64>, foldersOnly: Bool, filesOnly: Bool)
+        case length(NumericConstraint<Int>, foldersOnly: Bool, filesOnly: Bool)
+        case depth(NumericConstraint<Int>, foldersOnly: Bool, filesOnly: Bool)
+        case parent(String, foldersOnly: Bool, filesOnly: Bool)
+        case content(needle: String, caseSensitive: Bool, spotlightHits: Set<String>, foldersOnly: Bool, filesOnly: Bool)
+        case entryIdSet(Set<UInt32>, foldersOnly: Bool, filesOnly: Bool)
+        case width(NumericConstraint<Int>, foldersOnly: Bool, filesOnly: Bool)
+        case height(NumericConstraint<Int>, foldersOnly: Bool, filesOnly: Bool)
+        case duration(NumericConstraint<Int>, foldersOnly: Bool, filesOnly: Bool)
+        case substring(ptr: UnsafeBufferPointer<UInt8>, caseSensitive: Bool, matchPath: Bool, wholeWord: Bool, foldersOnly: Bool, filesOnly: Bool)
+        case wildcard(ptr: UnsafeBufferPointer<UInt8>, caseSensitive: Bool, matchPath: Bool, foldersOnly: Bool, filesOnly: Bool)
+        case regex(NSRegularExpression, matchPath: Bool, foldersOnly: Bool, filesOnly: Bool)
+        case fuzzy(ptr: UnsafeBufferPointer<UInt8>, matchPath: Bool, foldersOnly: Bool, filesOnly: Bool)
+        case folderOrFileOnly(foldersOnly: Bool, filesOnly: Bool)
+    }
+
+    private final class CompiledProgram: @unchecked Sendable {
+        var ops: [CompiledOp] = []
+        var childIndices: [Int] = []
+        var pinned: [PinnedBytes] = []
+        var rootIndex: Int = 0
+    }
+
+    private struct ProgramRawView: @unchecked Sendable {
+        let ops: UnsafeBufferPointer<CompiledOp>
+        let childIndices: UnsafeBufferPointer<Int>
+        let rootIndex: Int
+    }
+
+    public func search(
+        node: QueryNode,
+        in arena: FileIndexArena,
+        options: GlobalSearchOptions = GlobalSearchOptions(),
+        sort: SortSpec = SortSpec(),
+        limit: Int? = nil,
+        generationToken: UInt64? = nil
+    ) -> SearchResponse {
+        let start = ContinuousClock.now
+        let token = generationToken ?? nextGeneration()
+        let count = arena.count
+        guard count > 0 else {
+            return SearchResponse(matches: [], totalIndexed: 0, elapsedMilliseconds: 0)
+        }
+
+        let program = CompiledProgram()
+        program.rootIndex = compile(node, into: program, arena: arena, options: options)
+
+        let includeOmitted = options.includeOmitted
+        let deletedBit = EntryFlags.isDeleted.rawValue
+        let omittedBit = EntryFlags.isOmitted.rawValue
+
+        let workerCount = count >= 32_768 ? max(1, min(ProcessInfo.processInfo.activeProcessorCount, 12)) : 1
+        let chunkSize = (count + workerCount - 1) / workerCount
+
+        let partialResults = Mutex<[[UInt32]]>(Array(repeating: [], count: workerCount))
+        let cancelledFlag = Atomic<Bool>(false)
+
+        withExtendedLifetime(program) {
+            program.ops.withUnsafeBufferPointer { opsBuf in
+                program.childIndices.withUnsafeBufferPointer { childBuf in
+                    let progView = ProgramRawView(ops: opsBuf, childIndices: childBuf, rootIndex: program.rootIndex)
+
+                    arena.nameBytes.withUnsafeBufferPointer { nameBuf in
+                        arena.foldedBytes.withUnsafeBufferPointer { foldedBuf in
+                            arena.nameOffsets.withUnsafeBufferPointer { offsetBuf in
+                                arena.nameLengths.withUnsafeBufferPointer { lenBuf in
+                                    arena.sizes.withUnsafeBufferPointer { sizeBuf in
+                                        arena.datesModified.withUnsafeBufferPointer { dmBuf in
+                                            arena.datesCreated.withUnsafeBufferPointer { dcBuf in
+                                                arena.extensionIds.withUnsafeBufferPointer { extBuf in
+                                                    arena.flags.withUnsafeBufferPointer { flagBuf in
+                                                        let view = ArenaRawView(
+                                                            arena: arena,
+                                                            nameBytes: nameBuf,
+                                                            foldedBytes: foldedBuf,
+                                                            nameOffsets: offsetBuf,
+                                                            nameLengths: lenBuf,
+                                                            sizes: sizeBuf,
+                                                            datesModified: dmBuf,
+                                                            datesCreated: dcBuf,
+                                                            extensionIds: extBuf,
+                                                            flags: flagBuf
+                                                        )
+
+                                                        if workerCount == 1 {
+                                                            var local: [UInt32] = []
+                                                            local.reserveCapacity(min(count, 4096))
+                                                            for i in 0..<count {
+                                                                if (i & 4095) == 0 && generation.load(ordering: .relaxed) != token {
+                                                                    cancelledFlag.store(true, ordering: .relaxed)
+                                                                    break
+                                                                }
+                                                                let f = view.flags[i]
+                                                                if (f & deletedBit) != 0 { continue }
+                                                                if !includeOmitted && (f & omittedBit) != 0 { continue }
+                                                                if evalOp(progView.rootIndex, entryIndex: i, view: view, prog: progView) {
+                                                                    local.append(UInt32(i))
+                                                                }
+                                                            }
+                                                            partialResults.withLock { $0[0] = local }
+                                                        } else {
+                                                            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                                                                let lo = worker * chunkSize
+                                                                let hi = min(count, lo + chunkSize)
+                                                                guard lo < hi else { return }
+
+                                                                var local: [UInt32] = []
+                                                                local.reserveCapacity(512)
+                                                                for i in lo..<hi {
+                                                                    if (i & 4095) == 0 && generation.load(ordering: .relaxed) != token {
+                                                                        cancelledFlag.store(true, ordering: .relaxed)
+                                                                        return
+                                                                    }
+                                                                    let f = view.flags[i]
+                                                                    if (f & deletedBit) != 0 { continue }
+                                                                    if !includeOmitted && (f & omittedBit) != 0 { continue }
+                                                                    if evalOp(progView.rootIndex, entryIndex: i, view: view, prog: progView) {
+                                                                        local.append(UInt32(i))
+                                                                    }
+                                                                }
+                                                                partialResults.withLock { $0[worker] = local }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancelledFlag.load(ordering: .relaxed) {
+            return SearchResponse(matches: [], totalIndexed: count, elapsedMilliseconds: 0, wasCancelled: true)
+        }
+
+        let chunks = partialResults.withLock { $0 }
+        let totalMatched = chunks.reduce(0) { $0 + $1.count }
+        var combined: [UInt32] = []
+        combined.reserveCapacity(totalMatched)
+        for chunk in chunks {
+            combined.append(contentsOf: chunk)
+        }
+
+        if combined.count > 1 && combined.count <= 250_000 {
+            sortMatches(&combined, arena: arena, sort: sort)
+        } else if combined.count > 250_000 {
+            if sort.column != .name || !sort.ascending {
+                sortMatches(&combined, arena: arena, sort: sort)
+            }
+        }
+
+        if let limit, combined.count > limit {
+            combined.removeSubrange(limit..<combined.count)
+        }
+
+        let elapsed = ContinuousClock.now - start
+        let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+        return SearchResponse(matches: combined, totalIndexed: count, elapsedMilliseconds: ms, wasCancelled: false)
+    }
+
+    private func compile(
+        _ node: QueryNode,
+        into program: CompiledProgram,
+        arena: FileIndexArena,
+        options: GlobalSearchOptions
+    ) -> Int {
+        switch node {
+        case .all:
+            program.ops.append(.all)
+            return program.ops.count - 1
+        case .not(let inner):
+            let childIdx = compile(inner, into: program, arena: arena, options: options)
+            program.ops.append(.not(childIdx))
+            return program.ops.count - 1
+        case .and(let children):
+            let ids = children.map { compile($0, into: program, arena: arena, options: options) }
+            let start = program.childIndices.count
+            program.childIndices.append(contentsOf: ids)
+            program.ops.append(.and(start: start, count: ids.count))
+            return program.ops.count - 1
+        case .or(let children):
+            let ids = children.map { compile($0, into: program, arena: arena, options: options) }
+            let start = program.childIndices.count
+            program.childIndices.append(contentsOf: ids)
+            program.ops.append(.or(start: start, count: ids.count))
+            return program.ops.count - 1
+        case .function(let fn, let mods):
+            let op: CompiledOp
+            switch fn {
+            case .ext(let exts):
+                var ids = Set<UInt16>()
+                for e in exts {
+                    if let id = arena.extensionId(for: e) { ids.insert(id) }
+                }
+                if ids.isEmpty {
+                    op = .never
+                } else if ids.count == 1, let single = ids.first {
+                    op = .extSingle(single, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+                } else {
+                    op = .extSet(ids, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+                }
+            case .size(let c):
+                op = .size(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .dateModified(let c):
+                op = .dateModified(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .dateCreated(let c):
+                op = .dateCreated(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .length(let c):
+                op = .length(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .depth(let c):
+                op = .depth(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .parent(let p):
+                op = .parent(p, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .content(let needle):
+                let cs = mods.caseSensitive ?? options.caseSensitive
+                let hits = ContentSearchEngine().spotlightPaths(matching: needle, caseSensitive: cs)
+                op = .content(needle: needle, caseSensitive: cs, spotlightHits: hits, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .dupe(let mode):
+                let ids = DuplicateFinder().duplicateEntryIDs(in: arena, mode: mode)
+                op = ids.isEmpty ? .never : .entryIdSet(ids, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .width(let c):
+                op = .width(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .height(let c):
+                op = .height(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            case .duration(let c):
+                op = .duration(c, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly)
+            }
+            program.ops.append(op)
+            return program.ops.count - 1
+        case .term(let text, let mods):
+            if text.isEmpty {
+                if mods.foldersOnly || mods.filesOnly {
+                    program.ops.append(.folderOrFileOnly(foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
+                } else {
+                    program.ops.append(.all)
+                }
+                return program.ops.count - 1
+            }
+            let caseSensitive = mods.caseSensitive ?? options.caseSensitive
+            let isRegex = mods.regex ?? options.regex
+            let matchPath = mods.matchPath ?? options.matchPath
+            let wholeWord = mods.wholeWord ?? options.wholeWord
+            let isFuzzy = mods.fuzzy ?? options.fuzzy
+
+            if isRegex {
+                let rxOpts: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+                if let rx = try? NSRegularExpression(pattern: text, options: rxOpts) {
+                    program.ops.append(.regex(rx, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
+                } else {
+                    program.ops.append(.never)
+                }
+                return program.ops.count - 1
+            }
+
+            let pinned = PinnedBytes(Array((caseSensitive ? text : text.lowercased()).utf8))
+            program.pinned.append(pinned)
+            let roPtr = UnsafeBufferPointer(start: UnsafePointer(pinned.ptr.baseAddress), count: pinned.ptr.count)
+
+            if isFuzzy {
+                program.ops.append(.fuzzy(ptr: roPtr, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
+            } else if text.contains("*") || text.contains("?") {
+                program.ops.append(.wildcard(ptr: roPtr, caseSensitive: caseSensitive, matchPath: matchPath, foldersOnly: mods.foldersOnly, filesOnly: mods.filesOnly))
+            } else {
+                program.ops.append(.substring(
+                    ptr: roPtr,
+                    caseSensitive: caseSensitive,
+                    matchPath: matchPath,
+                    wholeWord: wholeWord,
+                    foldersOnly: mods.foldersOnly,
+                    filesOnly: mods.filesOnly
+                ))
+            }
+            return program.ops.count - 1
+        }
+    }
+
+    private func evalOp(_ opIndex: Int, entryIndex i: Int, view: ArenaRawView, prog: ProgramRawView) -> Bool {
+        switch prog.ops[opIndex] {
+        case .all:
+            return true
+        case .never:
+            return false
+        case .not(let inner):
+            return !evalOp(inner, entryIndex: i, view: view, prog: prog)
+        case .and(let start, let count):
+            for k in 0..<count {
+                if !evalOp(prog.childIndices[start + k], entryIndex: i, view: view, prog: prog) {
+                    return false
+                }
+            }
+            return true
+        case .or(let start, let count):
+            for k in 0..<count {
+                if evalOp(prog.childIndices[start + k], entryIndex: i, view: view, prog: prog) {
+                    return true
+                }
+            }
+            return false
+        case .folderOrFileOnly(let foldersOnly, let filesOnly):
+            return matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly)
+        case .extSingle(let id, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return view.extensionIds[i] == id
+        case .extSet(let ids, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return ids.contains(view.extensionIds[i])
+        case .size(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return c.matches(view.sizes[i])
+        case .dateModified(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return c.matches(view.datesModified[i])
+        case .dateCreated(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return c.matches(view.datesCreated[i])
+        case .length(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return c.matches(Int(view.nameLengths[i]))
+        case .depth(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return c.matches(view.arena.pathDepth(of: UInt32(i)))
+        case .parent(let targetParent, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return view.arena.parentPath(of: UInt32(i)).caseInsensitiveCompare(targetParent) == .orderedSame
+        case .content(let needle, let caseSensitive, let spotlightHits, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            let entryFlags = EntryFlags(rawValue: view.flags[i])
+            if entryFlags.contains(.isDirectory) || entryFlags.contains(.isDatalessCloud) { return false }
+            let path = view.arena.fullPath(of: UInt32(i))
+            if spotlightHits.contains(path) { return true }
+            return ContentSearchEngine().fileContains(
+                path: path,
+                needle: needle,
+                caseSensitive: caseSensitive,
+                flags: entryFlags,
+                fileSize: view.sizes[i]
+            )
+        case .entryIdSet(let ids, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            return ids.contains(UInt32(i))
+        case .width(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            let path = view.arena.fullPath(of: UInt32(i))
+            let ext = view.arena.extensionString(for: view.extensionIds[i])
+            guard let w = ExtendedPropertyStore.shared.properties(for: path, extension: ext, flags: EntryFlags(rawValue: view.flags[i]))?.width else { return false }
+            return c.matches(w)
+        case .height(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            let path = view.arena.fullPath(of: UInt32(i))
+            let ext = view.arena.extensionString(for: view.extensionIds[i])
+            guard let h = ExtendedPropertyStore.shared.properties(for: path, extension: ext, flags: EntryFlags(rawValue: view.flags[i]))?.height else { return false }
+            return c.matches(h)
+        case .duration(let c, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            let path = view.arena.fullPath(of: UInt32(i))
+            let ext = view.arena.extensionString(for: view.extensionIds[i])
+            guard let secs = ExtendedPropertyStore.shared.properties(for: path, extension: ext, flags: EntryFlags(rawValue: view.flags[i]))?.durationSeconds else { return false }
+            return c.matches(Int(secs.rounded()))
+        case .substring(let needle, let caseSensitive, let matchPath, let wholeWord, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            if matchPath {
+                let p = view.arena.fullPath(of: UInt32(i))
+                var hay = caseSensitive ? p : p.lowercased()
+                return hay.withUTF8 { buf in
+                    Self.containsBytes(haystack: buf, needle: needle, wholeWord: wholeWord)
+                }
+            } else {
+                let off = Int(view.nameOffsets[i])
+                let len = Int(view.nameLengths[i])
+                let fullBuf = caseSensitive ? view.nameBytes : view.foldedBytes
+                let slice = UnsafeBufferPointer(start: fullBuf.baseAddress?.advanced(by: off), count: len)
+                return Self.containsBytes(haystack: slice, needle: needle, wholeWord: wholeWord)
+            }
+        case .wildcard(let pattern, let caseSensitive, let matchPath, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            if matchPath {
+                let p = view.arena.fullPath(of: UInt32(i))
+                var hay = caseSensitive ? p : p.lowercased()
+                return hay.withUTF8 { Self.matchesWildcard(haystack: $0, pattern: pattern) }
+            } else {
+                let off = Int(view.nameOffsets[i])
+                let len = Int(view.nameLengths[i])
+                let fullBuf = caseSensitive ? view.nameBytes : view.foldedBytes
+                let slice = UnsafeBufferPointer(start: fullBuf.baseAddress?.advanced(by: off), count: len)
+                return Self.matchesWildcard(haystack: slice, pattern: pattern)
+            }
+        case .regex(let rx, let matchPath, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            let target = matchPath ? view.arena.fullPath(of: UInt32(i)) : view.arena.name(of: UInt32(i))
+            let nsRange = NSRange(target.startIndex..<target.endIndex, in: target)
+            return rx.firstMatch(in: target, options: [], range: nsRange) != nil
+        case .fuzzy(let needle, let matchPath, let foldersOnly, let filesOnly):
+            guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
+            if matchPath {
+                var hay = view.arena.fullPath(of: UInt32(i)).lowercased()
+                return hay.withUTF8 { Self.matchesFuzzy(haystack: $0, needle: needle) }
+            } else {
+                let off = Int(view.nameOffsets[i])
+                let len = Int(view.nameLengths[i])
+                let slice = UnsafeBufferPointer(start: view.foldedBytes.baseAddress?.advanced(by: off), count: len)
+                return Self.matchesFuzzy(haystack: slice, needle: needle)
+            }
+        }
+    }
+
+    @inline(__always)
+    private func matchesKind(flags: UInt16, foldersOnly: Bool, filesOnly: Bool) -> Bool {
+        let isDir = (flags & EntryFlags.isDirectory.rawValue) != 0
+        if foldersOnly && !isDir { return false }
+        if filesOnly && isDir { return false }
+        return true
+    }
+
+    @inline(__always)
+    private static func isWordByte(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    }
+
+    @inline(__always)
+    private static func containsBytes(
+        haystack: UnsafeBufferPointer<UInt8>,
+        needle: UnsafeBufferPointer<UInt8>,
+        wholeWord: Bool
+    ) -> Bool {
+        let nLen = needle.count
+        let hLen = haystack.count
+        if nLen == 0 { return true }
+        if nLen > hLen { return false }
+        let first = needle[0]
+        let limit = hLen - nLen
+
+        var i = 0
+        while i <= limit {
+            if haystack[i] == first {
+                var j = 1
+                while j < nLen && haystack[i + j] == needle[j] {
+                    j += 1
+                }
+                if j == nLen {
+                    if !wholeWord { return true }
+                    let leftOk = (i == 0) || !isWordByte(haystack[i - 1])
+                    let rightOk = (i + nLen == hLen) || !isWordByte(haystack[i + nLen])
+                    if leftOk && rightOk { return true }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func matchesWildcard(
+        haystack: UnsafeBufferPointer<UInt8>,
+        pattern: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        var hi = 0
+        var pi = 0
+        var starIdx = -1
+        var matchIdx = 0
+        let hLen = haystack.count
+        let pLen = pattern.count
+
+        while hi < hLen {
+            if pi < pLen && (pattern[pi] == 63 || pattern[pi] == haystack[hi]) {
+                hi += 1
+                pi += 1
+            } else if pi < pLen && pattern[pi] == 42 {
+                starIdx = pi
+                matchIdx = hi
+                pi += 1
+            } else if starIdx != -1 {
+                pi = starIdx + 1
+                matchIdx += 1
+                hi = matchIdx
+            } else {
+                return false
+            }
+        }
+        while pi < pLen && pattern[pi] == 42 {
+            pi += 1
+        }
+        return pi == pLen
+    }
+
+    private static func matchesFuzzy(
+        haystack: UnsafeBufferPointer<UInt8>,
+        needle: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        guard !needle.isEmpty else { return true }
+        var ni = 0
+        let nLen = needle.count
+        for b in haystack {
+            if b == needle[ni] {
+                ni += 1
+                if ni == nLen { return true }
+            }
+        }
+        return false
+    }
+
+    private func sortMatches(_ ids: inout [UInt32], arena: FileIndexArena, sort: SortSpec) {
+        let dirBit = EntryFlags.isDirectory.rawValue
+        let asc = sort.ascending
+        let foldersFirst = sort.foldersFirst
+
+        arena.foldedBytes.withUnsafeBufferPointer { fullFolded in
+            arena.nameOffsets.withUnsafeBufferPointer { offsets in
+                arena.nameLengths.withUnsafeBufferPointer { lengths in
+                    arena.flags.withUnsafeBufferPointer { flags in
+                        arena.sizes.withUnsafeBufferPointer { sizes in
+                            arena.datesModified.withUnsafeBufferPointer { dms in
+                                arena.datesCreated.withUnsafeBufferPointer { dcs in
+                                    ids.sort { a, b in
+                                        let ia = Int(a)
+                                        let ib = Int(b)
+                                        if foldersFirst {
+                                            let da = (flags[ia] & dirBit) != 0
+                                            let db = (flags[ib] & dirBit) != 0
+                                            if da != db { return da }
+                                        }
+
+                                        let cmp: Int
+                                        switch sort.column {
+                                        case .name:
+                                            let ba = UnsafeBufferPointer(
+                                                start: fullFolded.baseAddress?.advanced(by: Int(offsets[ia])),
+                                                count: Int(lengths[ia])
+                                            )
+                                            let bb = UnsafeBufferPointer(
+                                                start: fullFolded.baseAddress?.advanced(by: Int(offsets[ib])),
+                                                count: Int(lengths[ib])
+                                            )
+                                            cmp = NaturalSort.compareUTF8(ba, bb)
+                                        case .size:
+                                            let sa = sizes[ia]
+                                            let sb = sizes[ib]
+                                            cmp = sa < sb ? -1 : (sa > sb ? 1 : 0)
+                                        case .dateModified:
+                                            let ma = dms[ia]
+                                            let mb = dms[ib]
+                                            cmp = ma < mb ? -1 : (ma > mb ? 1 : 0)
+                                        case .dateCreated:
+                                            let ca = dcs[ia]
+                                            let cb = dcs[ib]
+                                            cmp = ca < cb ? -1 : (ca > cb ? 1 : 0)
+                                        case .fileExtension:
+                                            let ea = arena.extensionString(for: arena.extensionIds[ia])
+                                            let eb = arena.extensionString(for: arena.extensionIds[ib])
+                                            cmp = ea < eb ? -1 : (ea > eb ? 1 : 0)
+                                        case .path:
+                                            let pa = arena.parentPath(of: a)
+                                            let pb = arena.parentPath(of: b)
+                                            cmp = pa < pb ? -1 : (pa > pb ? 1 : 0)
+                                        }
+
+                                        return asc ? (cmp < 0) : (cmp > 0)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

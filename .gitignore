@@ -1,0 +1,27 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+EveryFile.xcodeproj/
+*.xcresult
+*.efdb
+*.log
+*.profraw
+
+# Secrets & signing material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+credentials*.json
+service-account*.json
+
+# AI / editor scratch
+.claude/
+.cursor/
+.gemini/
+.windsurf/

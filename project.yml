@@ -1,0 +1,114 @@
+name: EveryFile
+options:
+  bundleIdPrefix: com.aungmyokyaw.everyfile
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  EveryFile:
+    path: .
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ARCHS: "arm64 x86_64"
+    ONLY_ACTIVE_ARCH: NO
+    ENABLE_HARDENED_RUNTIME: NO
+    DEAD_CODE_STRIPPING: YES
+
+targets:
+  EveryFileDirect:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/EveryFileApp
+      - path: Resources/Assets.xcassets
+    dependencies:
+      - package: EveryFile
+        product: EveryFileCore
+    settings:
+      configs:
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+      base:
+        PRODUCT_NAME: EveryFile
+        PRODUCT_BUNDLE_IDENTIFIER: com.aungmyokyaw.everyfile.direct
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_APP_SANDBOX: NO
+    info:
+      path: Resources/Direct-Info.plist
+      properties:
+        CFBundleDisplayName: EveryFile
+        LSApplicationCategoryType: public.app-category.productivity
+        LSMinimumSystemVersion: "15.0"
+        NSHumanReadableCopyright: "Copyright © 2026 Aung Myo Kyaw. Free forever."
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+    entitlements:
+      path: Resources/EveryFileDirect.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.cs.allow-jit: false
+        com.apple.security.network.client: true
+    scheme:
+      testTargets:
+        - EveryFileUITests
+      gatherCoverageData: true
+
+  EveryFileMAS:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources/EveryFileApp
+      - path: Resources/Assets.xcassets
+    dependencies:
+      - package: EveryFile
+        product: EveryFileCore
+    settings:
+      base:
+        PRODUCT_NAME: EveryFile
+        PRODUCT_BUNDLE_IDENTIFIER: com.aungmyokyaw.everyfile.mas
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_APP_SANDBOX: YES
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) APP_STORE"
+    info:
+      path: Resources/MAS-Info.plist
+      properties:
+        CFBundleDisplayName: EveryFile
+        LSApplicationCategoryType: public.app-category.productivity
+        LSMinimumSystemVersion: "15.0"
+        NSHumanReadableCopyright: "Copyright © 2026 Aung Myo Kyaw. Free forever."
+        NSHighResolutionCapable: true
+        NSPrincipalClass: NSApplication
+    entitlements:
+      path: Resources/EveryFileMAS.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-write: true
+        com.apple.security.files.bookmarks.app-scope: true
+
+  EveryFileUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Tests/EveryFileUITests
+    dependencies:
+      - target: EveryFileDirect
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aungmyokyaw.everyfile.uitests
+        TEST_TARGET_NAME: EveryFileDirect
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_HARDENED_RUNTIME: NO
+        SWIFT_VERSION: "6.0"
