@@ -1,6 +1,6 @@
-.PHONY: all generate test bench build-cli build-direct build-mas dmg clean
+.PHONY: all generate test bench build-cli build dmg clean
 
-all: test build-direct build-mas
+all: test build
 
 generate:
 	xcodegen generate
@@ -14,11 +14,8 @@ bench:
 build-cli:
 	swift build -c release --product ef
 
-build-direct: generate
-	xcodebuild -project EveryFile.xcodeproj -scheme EveryFileDirect -configuration Release -derivedDataPath .build/dd-direct CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES build
-
-build-mas: generate
-	xcodebuild -project EveryFile.xcodeproj -scheme EveryFileMAS -configuration Release -derivedDataPath .build/dd-mas CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES build
+build: generate
+	xcodebuild -project EveryFile.xcodeproj -scheme EveryFile -configuration Release -derivedDataPath .build/dd-release CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES build
 
 dmg:
 	bash packaging/build-dmg.sh 1.0.0

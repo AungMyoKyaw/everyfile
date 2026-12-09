@@ -2,51 +2,75 @@ import AppKit
 import EveryFileCore
 import SwiftUI
 
+/// Custom floating panel that accepts key focus for typing and always dismisses on Escape.
+private final class QuickFindPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
+    }
+}
+
 /// Floating Spotlight-style Quick-Find HUD (v2.0) summoned via Cmd+Option+Space.
+/// Dismisses cleanly via Esc, clicking outside, Close button, or Cmd+Option+Space toggle.
 @MainActor
-final class QuickFindHUDController {
+final class QuickFindHUDController: NSObject, NSWindowDelegate {
     private let appState: AppState
     private let onExpandToMainWindow: (String) -> Void
-    private var panel: NSPanel?
+    private var panel: QuickFindPanel?
     private let hudModel: QuickFindHUDModel
 
     init(appState: AppState, onExpandToMainWindow: @escaping (String) -> Void) {
         self.appState = appState
         self.onExpandToMainWindow = onExpandToMainWindow
         self.hudModel = QuickFindHUDModel(appState: appState)
+        super.init()
     }
 
     func toggle() {
         if let panel, panel.isVisible {
-            panel.orderOut(nil)
+            dismiss()
             return
         }
         show()
     }
 
+    func dismiss() {
+        panel?.orderOut(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        dismiss()
+    }
+
     func show() {
         if panel == nil {
-            let p = NSPanel(
+            let p = QuickFindPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
-                styleMask: [.titled, .fullSizeContentView, .nonactivatingPanel],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            p.titleVisibility = .hidden
-            p.titlebarAppearsTransparent = true
             p.isFloatingPanel = true
             p.level = .floating
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             p.isMovableByWindowBackground = true
             p.backgroundColor = .clear
+            p.isOpaque = false
             p.hasShadow = true
             p.isReleasedWhenClosed = false
+            p.hidesOnDeactivate = true
+            p.delegate = self
+            p.onEscape = { [weak self] in self?.dismiss() }
 
             let view = QuickFindHUDView(
                 model: hudModel,
-                onDismiss: { [weak p] in p?.orderOut(nil) },
-                onExpand: { [weak self, weak p] query in
-                    p?.orderOut(nil)
+                onDismiss: { [weak self] in self?.dismiss() },
+                onExpand: { [weak self] query in
+                    self?.dismiss()
                     self?.onExpandToMainWindow(query)
                 }
             )
@@ -71,6 +95,7 @@ final class QuickFindHUDController {
 @Observable
 final class QuickFindHUDModel {
     private let appState: AppState
+    private var searchTask: Task<Void, Never>?
     var query: String = "" {
         didSet { refresh() }
     }
@@ -83,15 +108,27 @@ final class QuickFindHUDModel {
     }
 
     func refresh() {
-        let resp = appState.indexManager.search(
-            query: query,
-            options: appState.options,
-            sort: SortSpec(column: .name, ascending: true, foldersFirst: true),
-            limit: 12
-        )
-        elapsedMs = resp.elapsedMilliseconds
-        results = resp.matches.prefix(12).map { appState.indexManager.resolve($0) }
-        selectedIndex = results.isEmpty ? 0 : min(selectedIndex, results.count - 1)
+        searchTask?.cancel()
+        let q = query
+        let opts = appState.options
+        let manager = appState.indexManager
+
+        searchTask = Task.detached(priority: .high) { [weak self] in
+            let resp = manager.search(
+                query: q,
+                options: opts,
+                sort: SortSpec(column: .name, ascending: true, foldersFirst: true),
+                limit: 12
+            )
+            guard !resp.wasCancelled, !Task.isCancelled else { return }
+            let resolved = resp.matches.prefix(12).map { manager.resolve($0) }
+            await MainActor.run {
+                guard let self else { return }
+                self.elapsedMs = resp.elapsedMilliseconds
+                self.results = resolved
+                self.selectedIndex = resolved.isEmpty ? 0 : min(self.selectedIndex, resolved.count - 1)
+            }
+        }
     }
 
     func moveSelection(delta: Int) {
@@ -138,10 +175,21 @@ struct QuickFindHUDView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .help("Clear query")
                 }
                 Text(String(format: "%.1f ms", model.elapsedMs))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(.quaternary.opacity(0.6), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .help("Close Quick-Find (Esc)")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -204,10 +252,12 @@ struct QuickFindHUDView: View {
             Divider()
 
             HStack {
-                Text("↩ Open  ·  ⌘↩ Reveal  ·  ⇥ Full Table  ·  ⎋ Close")
+                Text("↩ Open  ·  ⇥ Full Table  ·  ⎋ Close")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button("Close", role: .cancel, action: onDismiss)
+                    .controlSize(.small)
                 Button("Open in Table") {
                     onExpand(model.query)
                 }

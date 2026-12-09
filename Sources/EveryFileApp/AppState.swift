@@ -12,9 +12,6 @@ final class AppState {
 
     let indexManager: IndexManager
     let batchRenamer = BatchRenamer()
-    #if !APP_STORE
-    private var ipcServer: IPCServer?
-    #endif
 
     var queryText: String = "" {
         didSet { scheduleSearch() }
@@ -42,28 +39,14 @@ final class AppState {
     var launchAtLogin: Bool = false
     var enabledOmissionPresets: Set<String> = []
     var customOmissions: [String] = []
-    var updateStatusMessage: String?
 
     var onResultsChanged: (() -> Void)?
 
     private var searchTask: Task<Void, Never>?
     private var lastLiveRefreshTime: ContinuousClock.Instant = .now
 
-    var isAppStoreBuild: Bool {
-        #if APP_STORE
-        return true
-        #else
-        return false
-        #endif
-    }
-
     init() {
-        #if APP_STORE
-        let provider: any VolumeAccessProvider = SandboxedVolumeAccessProvider()
-        #else
-        let provider: any VolumeAccessProvider = DirectVolumeAccessProvider()
-        #endif
-
+        let provider = SandboxedVolumeAccessProvider()
         self.indexManager = IndexManager(accessProvider: provider)
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         self.showOnboarding = !provider.hasRequiredAccess()
@@ -88,12 +71,6 @@ final class AppState {
                 }
             }
         }
-
-        #if !APP_STORE
-        let server = IPCServer(indexManager: indexManager)
-        try? server.start()
-        self.ipcServer = server
-        #endif
     }
 
     func startInitialIndexing(forceRescan: Bool = false) {
@@ -119,9 +96,6 @@ final class AppState {
     }
 
     func flushOnQuit() {
-        #if !APP_STORE
-        ipcServer?.stop()
-        #endif
         indexManager.saveSnapshot()
     }
 
@@ -149,8 +123,9 @@ final class AppState {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
         panel.prompt = "Grant Index Access"
-        panel.message = "Choose folders or external drives for EveryFile to index locally."
+        panel.message = "Choose folders or drives for EveryFile to index locally."
         if panel.runModal() == .OK {
             for url in panel.urls {
                 try? sandboxProvider.addFolder(url: url)
@@ -159,41 +134,6 @@ final class AppState {
             rescanAll()
         }
     }
-
-    func openFullDiskAccessSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    #if !APP_STORE
-    func checkForUpdatesManually() {
-        updateStatusMessage = "Checking GitHub Releases…"
-        Task {
-            guard let url = URL(string: "https://api.github.com/repos/AungMyoKyaw/everyfile/releases/latest") else { return }
-            var req = URLRequest(url: url)
-            req.setValue("EveryFile-macOS/1.0.0", forHTTPHeaderField: "User-Agent")
-            do {
-                let (data, response) = try await URLSession.shared.data(for: req)
-                if let http = response as? HTTPURLResponse, http.statusCode == 200,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let tag = json["tag_name"] as? String {
-                    await MainActor.run {
-                        self.updateStatusMessage = "Latest release: \(tag) (current: v1.0.0)"
-                    }
-                } else {
-                    await MainActor.run {
-                        self.updateStatusMessage = "You are on v1.0.0 (latest)."
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.updateStatusMessage = "Could not reach GitHub Releases."
-                }
-            }
-        }
-    }
-    #endif
 
     func updateSelection(_ ids: [UInt32]) {
         selectedIDs = ids
@@ -228,7 +168,7 @@ final class AppState {
         let sort = sortSpec
         let manager = indexManager
 
-        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+        searchTask = Task.detached(priority: .high) { [weak self] in
             let effectiveLimit: Int? = query.isEmpty ? 200_000 : nil
             let response = manager.search(query: query, options: opts, sort: sort, limit: effectiveLimit)
             guard !response.wasCancelled, !Task.isCancelled else { return }

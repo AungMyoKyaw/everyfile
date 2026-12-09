@@ -156,18 +156,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func presentBatchRename(paths: [String]) {
         guard let hostWindow = window, !paths.isEmpty else { return }
-        let sheet = NSWindow(
+        let sheet = DismissableSheetWindow(
             contentRect: NSRect(x: 0, y: 0, width: 680, height: 470),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         sheet.title = "Batch Rename"
+        sheet.onEscape = { [weak hostWindow, weak sheet] in
+            guard let hostWindow, let sheet else { return }
+            hostWindow.endSheet(sheet)
+        }
         sheet.contentView = NSHostingView(rootView: BatchRenameSheet(
             paths: paths,
             renamer: appState.batchRenamer,
             onCompleted: { [weak self] in self?.appState.rescanAll() },
-            onDismiss: { hostWindow.endSheet(sheet) }
+            onDismiss: { [weak hostWindow, weak sheet] in
+                guard let hostWindow, let sheet else { return }
+                hostWindow.endSheet(sheet)
+            }
         ))
         hostWindow.beginSheet(sheet)
     }
@@ -180,13 +187,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func presentOnboardingIfNeeded() {
         guard appState.showOnboarding, let hostWindow = window else { return }
-        let sheet = NSWindow(
+        let sheet = DismissableSheetWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
-        sheet.contentView = NSHostingView(rootView: OnboardingView(appState: appState) {
+        sheet.onEscape = { [weak self, weak hostWindow, weak sheet] in
+            self?.appState.showOnboarding = false
+            guard let hostWindow, let sheet else { return }
+            hostWindow.endSheet(sheet)
+        }
+        sheet.contentView = NSHostingView(rootView: OnboardingView(appState: appState) { [weak hostWindow, weak sheet] in
+            guard let hostWindow, let sheet else { return }
             hostWindow.endSheet(sheet)
         })
         hostWindow.beginSheet(sheet)
@@ -196,5 +209,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
         return false
+    }
+}
+
+private final class DismissableSheetWindow: NSWindow {
+    var onEscape: (() -> Void)?
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
     }
 }

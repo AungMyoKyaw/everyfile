@@ -39,9 +39,20 @@ final class EveryFileAppDelegate: NSObject, NSApplicationDelegate {
             self?.quickFindHUD.toggle()
         }
 
+        let hasInitialQuery: Bool
+        if let qIdx = CommandLine.arguments.firstIndex(of: "--query"),
+           qIdx + 1 < CommandLine.arguments.count {
+            appState.queryText = CommandLine.arguments[qIdx + 1]
+            hasInitialQuery = true
+        } else {
+            hasInitialQuery = false
+        }
+
         mainWindowController.summonWindow()
         if !CommandLine.arguments.contains("--ui-testing") {
-            mainWindowController.presentOnboardingIfNeeded()
+            if !hasInitialQuery && !CommandLine.arguments.contains("--skip-onboarding") {
+                mainWindowController.presentOnboardingIfNeeded()
+            }
             appState.startInitialIndexing()
         }
     }
@@ -86,6 +97,18 @@ final class EveryFileAppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
         let toolsMenuItem = NSMenuItem()
         let toolsMenu = NSMenu(title: "Tools")
         let renameItem = NSMenuItem(title: "Batch Rename Selected…", action: #selector(openBatchRename), keyEquivalent: "R")
@@ -104,6 +127,13 @@ final class EveryFileAppDelegate: NSObject, NSApplicationDelegate {
         viewMenu.addItem(withTitle: "Rescan Volumes", action: #selector(rescanVolumes), keyEquivalent: "r")
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
 
         NSApp.mainMenu = mainMenu
     }

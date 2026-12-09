@@ -24,6 +24,24 @@ public enum SnapshotStore {
             .appendingPathComponent("everyfile.efdb")
     }
 
+    /// Resolves the newest readable `.efdb` snapshot across the sandboxed App container and standard Application Support.
+    public static func resolveReadableSnapshotURL() -> URL {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let sandboxContainer = home
+            .appendingPathComponent("Library/Containers/com.aungmyokyaw.everyfile/Data/Library/Application Support/EveryFile/everyfile.efdb")
+        let candidates = [sandboxContainer, defaultSnapshotURL]
+        let existing = candidates.filter { fm.fileExists(atPath: $0.path) }
+        if let newest = existing.max(by: { a, b in
+            let da = (try? fm.attributesOfItem(atPath: a.path)[.modificationDate] as? Date) ?? .distantPast
+            let db = (try? fm.attributesOfItem(atPath: b.path)[.modificationDate] as? Date) ?? .distantPast
+            return da < db
+        }) {
+            return newest
+        }
+        return defaultSnapshotURL
+    }
+
     public static func save(arena: FileIndexArena, to url: URL = defaultSnapshotURL) throws {
         let fm = FileManager.default
         let dir = url.deletingLastPathComponent()

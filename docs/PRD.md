@@ -33,24 +33,24 @@
 
 ---
 
-## 3. Target Architecture & Dual-Distribution Strategy
+## 3. Target Architecture & Unified Sandboxed Distribution
 
 ### 3.1 Tech Stack & Platform Floor
 - **Language**: Pure **Swift 6** (strict concurrency, zero compiler/linter warnings).
-- **UI**: **AppKit** (`NSTableView`, `NSWindow`, `NSStatusItem`, `QLPreviewView`, `NSPasteboard`) for 120Hz virtualized rendering over 1M+ rows + **SwiftUI** for Settings, Onboarding, About/Follow CTA, and toolbar chrome.
+- **UI**: **AppKit** (`NSTableView`, `NSWindow`, `NSPanel`, `NSStatusItem`, `QLPreviewView`, `NSPasteboard`) for 120Hz virtualized rendering over 10M+ rows + **SwiftUI** for Settings, Onboarding, About/Follow CTA, and toolbar chrome.
 - **Minimum OS**: **macOS 15.0 (Sequoia)**.
 - **Binary Architecture**: **Universal (`arm64` + `x86_64`)**.
 
-### 3.2 Shared Core + Dual Targets
-Because Full Disk Access does **not** bypass the macOS App Sandbox, EveryFile splits cleanly into one shared Swift Package (`EveryFileCore`) and two thin app targets behind a single `VolumeAccessProvider` protocol:
+### 3.2 Unified Sandboxed Target
+EveryFile ships as a **single App Sandboxed target** (`EveryFile`, bundle ID `com.aungmyokyaw.everyfile`) across both the **Mac App Store** and **Homebrew Cask / Universal DMG**, backed by the shared `EveryFileCore` Swift Package:
 
-| Capability | `EveryFileDirect` (DMG + Homebrew Cask) | `EveryFileMAS` (Mac App Store) |
-| :--- | :--- | :--- |
-| **App Sandbox** | Disabled (Hardened Runtime + Developer ID + Notarized) | Enabled (`com.apple.security.app-sandbox`) |
-| **Disk Access** | Full Disk Access (FDA) → automatic whole-disk indexing (`/` + `/Volumes/*`) | `NSOpenPanel` + Security-Scoped Bookmarks (onboarding guides user to grant `~`, `/Applications`, and external drives) |
-| **CLI Binary (`ef`)** | Bundled & linked via Homebrew cask `binary` stanza | Not included (sandbox restriction) |
-| **Updates** | Zero background network calls; `brew upgrade` or explicit manual "Check for Updates…" (GitHub Releases) | Managed by Mac App Store (no network entitlement) |
-| **Cross-Promotion** | Links to GitHub / LinkedIn | Links to GitHub / LinkedIn; **strictly zero** mention or link to Direct/Homebrew build (App Review rule) |
+| Capability | `EveryFile` (Unified Sandboxed App) |
+| :--- | :--- |
+| **App Sandbox** | Enabled (`com.apple.security.app-sandbox`), **zero** network entitlement |
+| **Disk Access** | `NSOpenPanel` + persistent Security-Scoped Bookmarks (defaults to `~`; users can add any folder, external drive, or `/` Macintosh HD) |
+| **CLI & MCP (`ef`)** | Standalone SwiftPM binary (`ef` / `ef mcp`) bundled in DMG/Homebrew and auto-discovering the sandboxed `.efdb` snapshot |
+| **Updates** | Mac App Store or `brew upgrade` — strictly zero background network calls |
+| **Voluntary Follow CTA** | Unobtrusive links to GitHub & LinkedIn |
 
 ---
 

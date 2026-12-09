@@ -16,40 +16,42 @@ struct OnboardingView: View {
                     Text("Instant Voidtools Everything–style file search, native for macOS.")
                         .foregroundStyle(.secondary)
                 }
+                Spacer()
+                Button {
+                    appState.showOnboarding = false
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(.quaternary.opacity(0.6), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .help("Close (Esc)")
             }
 
             Divider()
 
-            if appState.isAppStoreBuild {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Choose Folders or Drives to Index")
-                        .font(.headline)
-                    Text("EveryFile runs inside the macOS App Sandbox. Grant access to your Home folder, Applications, or external drives to build your local instant index.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Button("Add Folder or Drive…") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Choose Folders or Drives to Index")
+                    .font(.headline)
+                Text("EveryFile runs inside the macOS App Sandbox with zero network access. Grant access to your Home folder, projects, external drives, or any volume you want to search instantly.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Choose Folder or Drive…") {
                         appState.addSandboxedFolder()
+                        onDismiss()
                     }
                     .buttonStyle(.borderedProminent)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Grant Full Disk Access")
-                        .font(.headline)
-                    Text("To index every file across your Mac and external drives (100% offline, zero telemetry), enable EveryFile in System Settings → Privacy & Security → Full Disk Access.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Open Full Disk Access Settings") {
-                            appState.openFullDiskAccessSettings()
-                        }
-                        .buttonStyle(.borderedProminent)
 
-                        Button("Start Indexing Now") {
-                            appState.showOnboarding = false
-                            appState.startInitialIndexing(forceRescan: true)
-                            onDismiss()
-                        }
+                    Spacer()
+
+                    Button("Close", role: .cancel) {
+                        appState.showOnboarding = false
+                        onDismiss()
                     }
                 }
             }
@@ -92,7 +94,7 @@ struct AboutEveryFileView: View {
                 .foregroundStyle(Color.accentColor)
             Text("EveryFile")
                 .font(.title.bold())
-            Text("Version 1.0.0 • Native Swift 6 + AppKit")
+            Text("Version 1.0.0 • Native Swift 6 + AppKit (Sandboxed)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             AuthorFollowCard()

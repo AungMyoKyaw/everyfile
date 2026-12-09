@@ -11,7 +11,7 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
 
             volumesTab
-                .tabItem { Label("Volumes", systemImage: "externaldrive") }
+                .tabItem { Label("Folders & Drives", systemImage: "externaldrive") }
 
             omissionsTab
                 .tabItem { Label("Omissions", systemImage: "eye.slash") }
@@ -28,21 +28,9 @@ struct SettingsView: View {
                 get: { appState.launchAtLogin },
                 set: { appState.setLaunchAtLogin($0) }
             ))
-            LabeledContent("Global Hotkey", value: "⌥ Option + Space")
-            LabeledContent("Privacy", value: "100% Offline • Zero Telemetry")
-
-            #if !APP_STORE
-            Section("Updates (Manual Only)") {
-                HStack {
-                    Button("Check for Updates…") {
-                        appState.checkForUpdatesManually()
-                    }
-                    if let msg = appState.updateStatusMessage {
-                        Text(msg).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            #endif
+            LabeledContent("Main Window Hotkey", value: "⌥ Option + Space")
+            LabeledContent("Quick-Find HUD Hotkey", value: "⌘ + ⌥ + Space")
+            LabeledContent("Privacy", value: "App Sandboxed • Zero Network")
         }
         .formStyle(.grouped)
     }
@@ -65,14 +53,8 @@ struct SettingsView: View {
             }
 
             HStack {
-                if appState.isAppStoreBuild {
-                    Button("Add Folder / Drive…") {
-                        appState.addSandboxedFolder()
-                    }
-                } else {
-                    Button("Full Disk Access Settings…") {
-                        appState.openFullDiskAccessSettings()
-                    }
+                Button("Add Folder / Drive…") {
+                    appState.addSandboxedFolder()
                 }
                 Spacer()
                 Button("Rescan All") {

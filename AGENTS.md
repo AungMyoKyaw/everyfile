@@ -4,10 +4,9 @@
 - **Targets**:
   - `EveryFileCore` (SPM library)
   - `ef` (`EveryFileCLI` executable + `ef mcp` stdio MCP server)
-  - `EveryFileDirect` (XcodeGen app target — non-sandboxed, FDA, IPC, bundled `ef`)
-  - `EveryFileMAS` (XcodeGen app target — App Sandbox, `-DAPP_STORE`, zero Direct/Homebrew references)
+  - `EveryFile` (Unified App Sandboxed XcodeGen app target for both Mac App Store & Homebrew Cask / DMG — Security-Scoped Bookmarks, zero network entitlement)
   - `EveryFileUITests` (XCUITest + `performAccessibilityAudit()` + `XCTApplicationLaunchMetric`)
-- **Quality Gates**: Zero errors, zero compiler warnings. Run `swift test -c release`, `xcodegen generate`, and `xcodebuild` for both `EveryFileDirect` and `EveryFileMAS` after any edit.
+- **Quality Gates**: Zero errors, zero compiler warnings. Run `swift test -c release`, `xcodegen generate`, and `xcodebuild -scheme EveryFile` after any edit.
 - **Safety Invariants**:
   - Never hydrate `SF_DATALESS` (`0x40000000`) iCloud files during indexing, content search, hashing, or media property reads.
-  - Never mention or link to Direct/Homebrew builds when `#if APP_STORE` is active.
+  - Keep App Sandbox strictly clean (zero network entitlement, user-selected folders/drives via `NSOpenPanel` + Security-Scoped Bookmarks).

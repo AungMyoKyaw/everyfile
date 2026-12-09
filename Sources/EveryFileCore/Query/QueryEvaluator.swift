@@ -222,9 +222,9 @@ public final class QueryEvaluator: Sendable {
             combined.append(contentsOf: chunk)
         }
 
-        if combined.count > 1 && combined.count <= 250_000 {
+        if combined.count > 1 && combined.count <= 50_000 {
             sortMatches(&combined, arena: arena, sort: sort)
-        } else if combined.count > 250_000 {
+        } else if combined.count > 50_000 {
             if sort.column != .name || !sort.ascending {
                 sortMatches(&combined, arena: arena, sort: sort)
             }
@@ -528,9 +528,12 @@ public final class QueryEvaluator: Sendable {
                 i += 1
             }
         } else {
+            // Dual-case first-byte fast reject avoids asciiLower() on 96%+ of non-matching bytes
+            let firstUpper: UInt8 = (first >= 97 && first <= 122) ? (first &- 32) : first
             var i = 0
             while i <= limit {
-                if asciiLower(haystack[i]) == first {
+                let hb = haystack[i]
+                if hb == first || hb == firstUpper {
                     var j = 1
                     while j < nLen && asciiLower(haystack[i + j]) == needle[j] { j += 1 }
                     if j == nLen {

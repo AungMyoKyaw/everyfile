@@ -129,7 +129,7 @@ if args.showVersion {
 
 if let dupeMode = args.dupeMode {
     do {
-        let arena = try SnapshotStore.load()
+        let arena = try SnapshotStore.load(from: SnapshotStore.resolveReadableSnapshotURL())
         let groups = Array(DuplicateFinder().findGroups(in: arena, mode: dupeMode).prefix(args.limit ?? 100))
         if args.jsonOutput {
             let enc = JSONEncoder()
@@ -190,7 +190,7 @@ if !args.offline, let ipcResp = IPCClient.send(request: req) {
 
 // Offline fallback via everyfile.efdb
 do {
-    let arena = try SnapshotStore.load()
+    let arena = try SnapshotStore.load(from: SnapshotStore.resolveReadableSnapshotURL())
     let parser = QueryParser()
     let evaluator = QueryEvaluator()
     let ast = parser.parse(queryString)

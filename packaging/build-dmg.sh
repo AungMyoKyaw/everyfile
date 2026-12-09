@@ -16,9 +16,9 @@ swift build -c release --arch arm64 --arch x86_64 --product ef
 EF_BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
 EF_BIN="${EF_BIN_DIR}/ef"
 
-echo "==> Building Universal EveryFileDirect.app..."
+echo "==> Building Universal EveryFile.app (Sandboxed)..."
 xcodebuild -project EveryFile.xcodeproj \
-  -scheme EveryFileDirect \
+  -scheme EveryFile \
   -configuration Release \
   -derivedDataPath "${ROOT_DIR}/.build/dd-release" \
   ARCHS="arm64 x86_64" \
@@ -40,7 +40,7 @@ chmod +x "${STAGE_DIR}/EveryFile.app/Contents/Helpers/ef"
 if [[ -n "${SIGNING_IDENTITY:-}" ]]; then
   echo "==> Codesigning EveryFile.app with Hardened Runtime..."
   codesign --force --options runtime --timestamp --sign "${SIGNING_IDENTITY}" "${STAGE_DIR}/EveryFile.app/Contents/Helpers/ef"
-  codesign --force --deep --options runtime --timestamp --entitlements "${ROOT_DIR}/Resources/EveryFileDirect.entitlements" --sign "${SIGNING_IDENTITY}" "${STAGE_DIR}/EveryFile.app"
+  codesign --force --deep --options runtime --timestamp --entitlements "${ROOT_DIR}/Resources/EveryFile.entitlements" --sign "${SIGNING_IDENTITY}" "${STAGE_DIR}/EveryFile.app"
 fi
 
 ln -s /Applications "${STAGE_DIR}/Applications"

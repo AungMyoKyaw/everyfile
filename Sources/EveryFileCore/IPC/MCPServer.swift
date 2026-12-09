@@ -6,7 +6,7 @@ import Foundation
 public final class MCPServer: Sendable {
     private let snapshotURL: URL
 
-    public init(snapshotURL: URL = SnapshotStore.defaultSnapshotURL) {
+    public init(snapshotURL: URL = SnapshotStore.resolveReadableSnapshotURL()) {
         self.snapshotURL = snapshotURL
     }
 

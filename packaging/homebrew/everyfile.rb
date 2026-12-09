@@ -18,9 +18,10 @@ cask "everyfile" do
   binary "#{appdir}/EveryFile.app/Contents/Helpers/ef"
 
   zap trash: [
+    "~/Library/Containers/com.aungmyokyaw.everyfile",
     "~/Library/Application Support/EveryFile",
-    "~/Library/Caches/com.aungmyokyaw.everyfile.direct",
-    "~/Library/Preferences/com.aungmyokyaw.everyfile.direct.plist",
-    "~/Library/Saved Application State/com.aungmyokyaw.everyfile.direct.savedState",
+    "~/Library/Caches/com.aungmyokyaw.everyfile",
+    "~/Library/Preferences/com.aungmyokyaw.everyfile.plist",
+    "~/Library/Saved Application State/com.aungmyokyaw.everyfile.savedState",
   ]
 end
