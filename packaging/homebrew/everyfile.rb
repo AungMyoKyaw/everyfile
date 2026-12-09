@@ -1,6 +1,6 @@
 cask "everyfile" do
   version "1.0.0"
-  sha256 :no_check # Replace with SHA-256 of EveryFile-#{version}-universal.dmg upon GitHub Release
+  sha256 "1f96dfb34a2ec1fa4301776bf1cd2addab3ac5a840afbd63d07cef87ba9a9658"
 
   url "https://github.com/AungMyoKyaw/everyfile/releases/download/v#{version}/EveryFile-#{version}-universal.dmg"
   name "EveryFile"
