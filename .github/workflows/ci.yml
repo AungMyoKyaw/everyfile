@@ -1,0 +1,48 @@
+name: EveryFile CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    name: Swift 6 Tests & Universal Release Build
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Show Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Run EveryFileCore Release Tests
+        run: swift test -c release
+
+      - name: Build Universal ef CLI (arm64 + x86_64)
+        run: swift build -c release --arch arm64 --arch x86_64 --product ef
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Universal EveryFile.app (Release, Zero Errors)
+        run: |
+          xcodebuild -project EveryFile.xcodeproj \
+            -scheme EveryFile \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            ARCHS="arm64 x86_64" \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
