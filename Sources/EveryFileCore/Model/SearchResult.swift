@@ -19,7 +19,7 @@ public struct ResolvedEntry: Sendable, Hashable, Codable {
     public let dateModified: Int64
     public let dateCreated: Int64
     public let fileExtension: String
-    public let flagsRaw: UInt16
+    public let flagsRaw: UInt8
     public let volumeId: UInt8
 
     public var flags: EntryFlags { EntryFlags(rawValue: flagsRaw) }

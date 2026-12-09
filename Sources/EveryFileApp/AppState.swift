@@ -47,6 +47,7 @@ final class AppState {
     var onResultsChanged: (() -> Void)?
 
     private var searchTask: Task<Void, Never>?
+    private var lastLiveRefreshTime: ContinuousClock.Instant = .now
 
     var isAppStoreBuild: Bool {
         #if APP_STORE
@@ -77,9 +78,14 @@ final class AppState {
 
         indexManager.onIndexUpdated = { [weak self] count in
             Task { @MainActor in
-                self?.totalIndexed = count
-                self?.estimatedMemoryMB = Double(self?.indexManager.estimatedMemoryBytes ?? 0) / (1024.0 * 1024.0)
-                self?.scheduleSearch()
+                guard let self else { return }
+                self.totalIndexed = count
+                self.estimatedMemoryMB = Double(self.indexManager.estimatedMemoryBytes) / (1024.0 * 1024.0)
+                let now = ContinuousClock.now
+                if now - self.lastLiveRefreshTime >= .seconds(1) {
+                    self.lastLiveRefreshTime = now
+                    self.scheduleSearch()
+                }
             }
         }
 
@@ -223,7 +229,8 @@ final class AppState {
         let manager = indexManager
 
         searchTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let response = manager.search(query: query, options: opts, sort: sort, limit: nil)
+            let effectiveLimit: Int? = query.isEmpty ? 200_000 : nil
+            let response = manager.search(query: query, options: opts, sort: sort, limit: effectiveLimit)
             guard !response.wasCancelled, !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self else { return }

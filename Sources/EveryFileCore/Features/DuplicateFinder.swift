@@ -88,7 +88,7 @@ public struct DuplicateFinder: Sendable {
                 let idx = Int(id)
                 let f = arena.flags[idx]
                 if (f & (deletedBit | dirBit)) != 0 { continue }
-                let sz = arena.sizes[idx]
+                let sz = arena.size(of: idx)
                 guard sz >= minFileSize else { continue }
                 bySize[sz, default: []].append(id)
             }
@@ -105,7 +105,7 @@ public struct DuplicateFinder: Sendable {
                 let idx = Int(id)
                 let f = arena.flags[idx]
                 if (f & (deletedBit | dirBit | datalessBit)) != 0 { continue }
-                let sz = arena.sizes[idx]
+                let sz = arena.size(of: idx)
                 guard sz >= minFileSize else { continue }
                 bySize[sz, default: []].append(id)
             }

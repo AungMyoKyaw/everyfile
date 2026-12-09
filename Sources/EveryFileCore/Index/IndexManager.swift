@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Synchronization
 
@@ -10,14 +11,18 @@ public enum IndexStatus: Sendable, Equatable {
 
 /// High-level coordinator owning the `FileIndexArena`, `FastScanner`, `FSEventsMonitor`,
 /// `SnapshotStore`, `QueryParser`, and `QueryEvaluator`.
+/// Uses a POSIX reader-writer lock around `arena` so concurrent searches never trigger Swift
+/// Copy-on-Write array clones during live FSEvents updates.
 public final class IndexManager: @unchecked Sendable {
     public let accessProvider: any VolumeAccessProvider
     public let snapshotURL: URL
 
-    private let arenaLock = Mutex<FileIndexArena>(FileIndexArena(estimatedCapacity: 65_536))
+    private var arena: FileIndexArena = FileIndexArena(estimatedCapacity: 65_536)
+    private var rwlock = pthread_rwlock_t()
     private let parser = QueryParser()
     private let evaluator = QueryEvaluator()
     private let scanner = FastScanner()
+    private let firmlinkResolver = FirmlinkResolver()
     private var monitors: [FSEventsMonitor] = []
     private let statusLock = Mutex<IndexStatus>(.idle)
     private let omissionLock = Mutex<[String]>([])
@@ -40,6 +45,26 @@ public final class IndexManager: @unchecked Sendable {
     ) {
         self.accessProvider = accessProvider
         self.snapshotURL = snapshotURL
+        pthread_rwlock_init(&rwlock, nil)
+    }
+
+    deinit {
+        stopMonitors()
+        pthread_rwlock_destroy(&rwlock)
+    }
+
+    @inline(__always)
+    private func withReadLock<T>(_ body: (FileIndexArena) -> T) -> T {
+        pthread_rwlock_rdlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
+        return body(arena)
+    }
+
+    @inline(__always)
+    private func withWriteLock<T>(_ body: (inout FileIndexArena) -> T) -> T {
+        pthread_rwlock_wrlock(&rwlock)
+        defer { pthread_rwlock_unlock(&rwlock) }
+        return body(&arena)
     }
 
     public var status: IndexStatus {
@@ -47,20 +72,20 @@ public final class IndexManager: @unchecked Sendable {
     }
 
     public var totalIndexedCount: Int {
-        arenaLock.withLock { $0.count }
+        withReadLock { $0.count }
     }
 
     public var estimatedMemoryBytes: Int {
-        arenaLock.withLock { $0.estimatedMemoryBytes }
+        withReadLock { $0.estimatedMemoryBytes }
     }
 
     public var volumes: [VolumeInfo] {
-        arenaLock.withLock { $0.volumes }
+        withReadLock { $0.volumes }
     }
 
     public func setOmissionPatterns(_ patterns: [String]) {
         omissionLock.withLock { $0 = patterns }
-        arenaLock.withLock { $0.applyOmissionPatterns(patterns) }
+        withWriteLock { $0.applyOmissionPatterns(patterns) }
         onIndexUpdated?(totalIndexedCount)
     }
 
@@ -88,7 +113,7 @@ public final class IndexManager: @unchecked Sendable {
                 if !omissions.isEmpty {
                     loaded.applyOmissionPatterns(omissions)
                 }
-                arenaLock.withLock { $0 = loaded }
+                withWriteLock { $0 = loaded }
                 let elapsed = ContinuousClock.now - start
                 let secs = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
                 updateStatus(.ready(totalFiles: loaded.count, elapsedSeconds: secs))
@@ -147,8 +172,9 @@ public final class IndexManager: @unchecked Sendable {
         if !omissions.isEmpty {
             freshArena.applyOmissionPatterns(omissions)
         }
+        freshArena.trimToFit()
 
-        arenaLock.withLock { $0 = freshArena }
+        withWriteLock { $0 = freshArena }
         let elapsed = ContinuousClock.now - start
         let secs = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         updateStatus(.ready(totalFiles: freshArena.count, elapsedSeconds: secs))
@@ -159,9 +185,10 @@ public final class IndexManager: @unchecked Sendable {
     }
 
     public func saveSnapshot() {
-        let current = arenaLock.withLock { $0 }
-        guard current.count > 0 else { return }
-        try? SnapshotStore.save(arena: current, to: snapshotURL)
+        withReadLock { current in
+            guard current.count > 0 else { return }
+            try? SnapshotStore.save(arena: current, to: snapshotURL)
+        }
     }
 
     public func search(
@@ -172,29 +199,30 @@ public final class IndexManager: @unchecked Sendable {
     ) -> SearchResponse {
         let token = evaluator.nextGeneration()
         let ast = parser.parse(query)
-        let arena = arenaLock.withLock { $0 }
-        return evaluator.search(
-            node: ast,
-            in: arena,
-            options: options,
-            sort: sort,
-            limit: limit,
-            generationToken: token
-        )
+        return withReadLock { currentArena in
+            evaluator.search(
+                node: ast,
+                in: currentArena,
+                options: options,
+                sort: sort,
+                limit: limit,
+                generationToken: token
+            )
+        }
     }
 
     public func resolve(_ entryId: UInt32) -> ResolvedEntry {
-        let arena = arenaLock.withLock { $0 }
-        return arena.resolve(entryId)
+        withReadLock { $0.resolve(entryId) }
     }
 
     public func resolveBatch(_ entryIds: ArraySlice<UInt32>) -> [ResolvedEntry] {
-        let arena = arenaLock.withLock { $0 }
-        return entryIds.map { arena.resolve($0) }
+        withReadLock { currentArena in
+            entryIds.map { currentArena.resolve($0) }
+        }
     }
 
     private func startLiveMonitors() {
-        let vols = arenaLock.withLock { $0.volumes }
+        let vols = withReadLock { $0.volumes }
         let localPaths = vols.filter { $0.isOnline && !$0.isNetwork }.map { $0.rootPath }
         guard !localPaths.isEmpty else { return }
         let sinceId = vols.map { $0.lastEventId }.min() ?? 0
@@ -213,43 +241,58 @@ public final class IndexManager: @unchecked Sendable {
     }
 
     private func handleFSEventBatch(_ batch: FSEventBatch) {
-        var needsNotify = false
-        arenaLock.withLock { arena in
-            for i in 0..<arena.volumes.count {
-                if batch.latestEventId > arena.volumes[i].lastEventId {
-                    arena.volumes[i].lastEventId = batch.latestEventId
-                }
-            }
-            for ev in batch.events {
-                if ev.isHistoryDone { continue }
-                let fm = FileManager.default
-                if fm.fileExists(atPath: ev.path) {
-                    if let attrs = try? fm.attributesOfItem(atPath: ev.path) {
-                        let name = (ev.path as NSString).lastPathComponent
-                        guard !name.isEmpty else { continue }
-                        let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
-                        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-                        let mod = Int64(((attrs[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970)
-                        let cr = Int64(((attrs[.creationDate] as? Date) ?? Date()).timeIntervalSince1970)
-                        var flags: EntryFlags = []
-                        if isDir { flags.insert(.isDirectory) }
-                        if name.hasPrefix(".") { flags.insert(.isHidden) }
-                        _ = arena.appendEntry(
-                            name: name,
-                            parentId: 0,
-                            size: size,
-                            dateModified: mod,
-                            dateCreated: cr,
-                            flags: flags,
-                            volumeId: 0
-                        )
-                        needsNotify = true
-                    }
-                }
+        let snapDir = snapshotURL.deletingLastPathComponent().path
+        let fm = FileManager.default
+
+        // Filter and stat outside the write lock to minimize lock hold time
+        struct PendingEvent {
+            let name: String
+            let size: UInt64
+            let mod: Int64
+            let cr: Int64
+            let flags: EntryFlags
+        }
+        var pending: [PendingEvent] = []
+        for ev in batch.events {
+            if ev.isHistoryDone { continue }
+            if ev.path.hasPrefix(snapDir) || firmlinkResolver.shouldSkipPath(ev.path) { continue }
+            if fm.fileExists(atPath: ev.path),
+               let attrs = try? fm.attributesOfItem(atPath: ev.path) {
+                let name = (ev.path as NSString).lastPathComponent
+                guard !name.isEmpty else { continue }
+                let isDir = (attrs[.type] as? FileAttributeType) == .typeDirectory
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let mod = Int64(((attrs[.modificationDate] as? Date) ?? Date()).timeIntervalSince1970)
+                let cr = Int64(((attrs[.creationDate] as? Date) ?? Date()).timeIntervalSince1970)
+                var flags: EntryFlags = []
+                if isDir { flags.insert(.isDirectory) }
+                if name.hasPrefix(".") { flags.insert(.isHidden) }
+                pending.append(PendingEvent(name: name, size: size, mod: mod, cr: cr, flags: flags))
             }
         }
-        if needsNotify {
-            onIndexUpdated?(totalIndexedCount)
+
+        let newCount: Int = withWriteLock { currentArena in
+            for i in 0..<currentArena.volumes.count {
+                if batch.latestEventId > currentArena.volumes[i].lastEventId {
+                    currentArena.volumes[i].lastEventId = batch.latestEventId
+                }
+            }
+            for item in pending {
+                _ = currentArena.appendEntry(
+                    name: item.name,
+                    parentId: 0,
+                    size: item.size,
+                    dateModified: item.mod,
+                    dateCreated: item.cr,
+                    flags: item.flags,
+                    volumeId: 0
+                )
+            }
+            return currentArena.count
+        }
+
+        if !pending.isEmpty {
+            onIndexUpdated?(newCount)
         }
     }
 

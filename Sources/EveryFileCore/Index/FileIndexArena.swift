@@ -1,21 +1,25 @@
 import Foundation
 
-/// Data-Oriented Structure-of-Arrays (SoA) file catalog arena.
-/// Holds 1,000,000+ file entries in < 120 MB RAM with zero Foundation.URL or per-entry Swift String allocations.
+/// Ultra-compact Data-Oriented Structure-of-Arrays (SoA) file catalog arena.
+/// Holds 1,000,000+ file entries in ~42 MB RAM with zero Foundation.URL or per-entry String allocations:
+/// - Single UTF-8 name buffer (no duplicate folded copy; ASCII folding happens branchlessly in registers)
+/// - Sentinel-terminated `nameOffsets` (count + 1) eliminates `nameLengths` column
+/// - Compact `UInt32` Unix timestamps (valid through year 2106)
+/// - Compact `UInt32` sizes + sparse overflow table for files >= 4 GiB
+/// - Compact `UInt8` flags
 public final class FileIndexArena: @unchecked Sendable {
-    // Contiguous UTF-8 storage for original names and pre-lowercased search names
+    // Contiguous UTF-8 storage for original names (ASCII case folding done on the fly)
     public internal(set) var nameBytes: [UInt8] = []
-    public internal(set) var foldedBytes: [UInt8] = []
 
-    // Parallel SoA metadata columns indexed by EntryID (0 ..< count)
-    public internal(set) var nameOffsets: [UInt32] = []
-    public internal(set) var nameLengths: [UInt16] = []
+    // Sentinel-terminated offsets: count + 1 entries; length(i) = nameOffsets[i + 1] - nameOffsets[i]
+    public internal(set) var nameOffsets: [UInt32] = [0]
     public internal(set) var parentIds: [Int32] = []
-    public internal(set) var sizes: [UInt64] = []
-    public internal(set) var datesModified: [Int64] = []
-    public internal(set) var datesCreated: [Int64] = []
+    public internal(set) var sizesCompact: [UInt32] = []
+    public internal(set) var largeSizes: [UInt32: UInt64] = [:]
+    public internal(set) var datesModified: [UInt32] = []
+    public internal(set) var datesCreated: [UInt32] = []
     public internal(set) var extensionIds: [UInt16] = []
-    public internal(set) var flags: [UInt16] = []
+    public internal(set) var flags: [UInt8] = []
     public internal(set) var volumeIds: [UInt8] = []
 
     // Interned lowercase extension table (index 0 = "")
@@ -25,24 +29,67 @@ public final class FileIndexArena: @unchecked Sendable {
     // Volume registry
     public internal(set) var volumes: [VolumeInfo] = []
 
-    public var count: Int { nameOffsets.count }
+    public var count: Int { parentIds.count }
 
     public init(estimatedCapacity: Int = 65_536) {
         reserveCapacity(estimatedCapacity)
     }
 
     public func reserveCapacity(_ capacity: Int) {
-        nameBytes.reserveCapacity(capacity * 24)
-        foldedBytes.reserveCapacity(capacity * 24)
-        nameOffsets.reserveCapacity(capacity)
-        nameLengths.reserveCapacity(capacity)
+        guard capacity > 0 else { return }
+        nameBytes.reserveCapacity(capacity * 22)
+        nameOffsets.reserveCapacity(capacity + 1)
         parentIds.reserveCapacity(capacity)
-        sizes.reserveCapacity(capacity)
+        sizesCompact.reserveCapacity(capacity)
         datesModified.reserveCapacity(capacity)
         datesCreated.reserveCapacity(capacity)
         extensionIds.reserveCapacity(capacity)
         flags.reserveCapacity(capacity)
         volumeIds.reserveCapacity(capacity)
+    }
+
+    /// Releases geometric Array growth slack after a full volume scan finishes,
+    /// leaving small headroom for live FSEvents appends without triggering 2x doubling.
+    public func trimToFit() {
+        let extraEntries = 4_096
+        let extraBytes = 128 * 1024
+        nameBytes = Self.exactCopy(nameBytes, extraCapacity: extraBytes)
+        nameOffsets = Self.exactCopy(nameOffsets, extraCapacity: extraEntries)
+        parentIds = Self.exactCopy(parentIds, extraCapacity: extraEntries)
+        sizesCompact = Self.exactCopy(sizesCompact, extraCapacity: extraEntries)
+        datesModified = Self.exactCopy(datesModified, extraCapacity: extraEntries)
+        datesCreated = Self.exactCopy(datesCreated, extraCapacity: extraEntries)
+        extensionIds = Self.exactCopy(extensionIds, extraCapacity: extraEntries)
+        flags = Self.exactCopy(flags, extraCapacity: extraEntries)
+        volumeIds = Self.exactCopy(volumeIds, extraCapacity: extraEntries)
+    }
+
+    private static func exactCopy<T>(_ source: [T], extraCapacity: Int) -> [T] {
+        var copy: [T] = []
+        copy.reserveCapacity(source.count + extraCapacity)
+        copy.append(contentsOf: source)
+        return copy
+    }
+
+    @inline(__always)
+    public func nameLength(at index: Int) -> Int {
+        Int(nameOffsets[index + 1] &- nameOffsets[index])
+    }
+
+    @inline(__always)
+    public func size(of index: Int) -> UInt64 {
+        let compact = sizesCompact[index]
+        if compact == UInt32.max {
+            return largeSizes[UInt32(index)] ?? UInt64(UInt32.max)
+        }
+        return UInt64(compact)
+    }
+
+    @inline(__always)
+    private static func clampTimestamp(_ ts: Int64) -> UInt32 {
+        if ts <= 0 { return 0 }
+        if ts >= Int64(UInt32.max) { return UInt32.max }
+        return UInt32(ts)
     }
 
     @discardableResult
@@ -90,34 +137,28 @@ public final class FileIndexArena: @unchecked Sendable {
         flags entryFlags: EntryFlags,
         volumeId: UInt8
     ) -> UInt32 {
-        let id = UInt32(nameOffsets.count)
-        let offset = UInt32(nameBytes.count)
-        let length = UInt16(min(nameUTF8.count, Int(UInt16.max)))
+        let id = UInt32(parentIds.count)
+        let length = min(nameUTF8.count, Int(UInt16.max))
 
-        nameBytes.append(contentsOf: nameUTF8.prefix(Int(length)))
-        // Fold ASCII uppercase to lowercase in parallel arena for fast case-insensitive scans
-        let startFold = foldedBytes.count
-        foldedBytes.append(contentsOf: nameUTF8.prefix(Int(length)))
-        for idx in startFold..<(startFold + Int(length)) {
-            let b = foldedBytes[idx]
-            if b >= 65 && b <= 90 {
-                foldedBytes[idx] = b &+ 32
-            }
-        }
+        nameBytes.append(contentsOf: nameUTF8.prefix(length))
+        nameOffsets.append(UInt32(nameBytes.count))
 
         let extId: UInt16
         if entryFlags.contains(.isDirectory) {
             extId = 0
         } else {
-            extId = extractAndInternExtension(from: nameUTF8, length: Int(length))
+            extId = extractAndInternExtension(from: nameUTF8, length: length)
         }
 
-        nameOffsets.append(offset)
-        nameLengths.append(length)
         parentIds.append(parentId)
-        sizes.append(size)
-        datesModified.append(dateModified)
-        datesCreated.append(dateCreated)
+        if size >= UInt64(UInt32.max) {
+            sizesCompact.append(UInt32.max)
+            largeSizes[id] = size
+        } else {
+            sizesCompact.append(UInt32(size))
+        }
+        datesModified.append(Self.clampTimestamp(dateModified))
+        datesCreated.append(Self.clampTimestamp(dateCreated))
         extensionIds.append(extId)
         flags.append(entryFlags.rawValue)
         volumeIds.append(volumeId)
@@ -151,7 +192,6 @@ public final class FileIndexArena: @unchecked Sendable {
 
     private func extractAndInternExtension(from buf: UnsafeBufferPointer<UInt8>, length: Int) -> UInt16 {
         guard length > 1 else { return 0 }
-        // Find last '.' after index 0 (so ".bashrc" has no extension)
         var dotIdx = -1
         for i in stride(from: length - 1, through: 1, by: -1) {
             if buf[i] == 46 { // '.'
@@ -170,9 +210,9 @@ public final class FileIndexArena: @unchecked Sendable {
     public func name(of entryId: UInt32) -> String {
         let i = Int(entryId)
         let off = Int(nameOffsets[i])
-        let len = Int(nameLengths[i])
-        guard len > 0 else { return "" }
-        return String(decoding: nameBytes[off..<(off + len)], as: UTF8.self)
+        let end = Int(nameOffsets[i + 1])
+        guard end > off else { return "" }
+        return String(decoding: nameBytes[off..<end], as: UTF8.self)
     }
 
     public func parentPath(of entryId: UInt32) -> String {
@@ -191,8 +231,8 @@ public final class FileIndexArena: @unchecked Sendable {
         while current >= 0 && guardDepth < 128 {
             let idx = Int(current)
             let off = Int(nameOffsets[idx])
-            let len = Int(nameLengths[idx])
-            components.append(off..<(off + len))
+            let end = Int(nameOffsets[idx + 1])
+            components.append(off..<end)
             current = parentIds[idx]
             guardDepth += 1
         }
@@ -246,21 +286,22 @@ public final class FileIndexArena: @unchecked Sendable {
             name: n,
             parentPath: pPath,
             fullPath: fPath,
-            size: sizes[i],
-            dateModified: datesModified[i],
-            dateCreated: datesCreated[i],
+            size: size(of: i),
+            dateModified: Int64(datesModified[i]),
+            dateCreated: Int64(datesCreated[i]),
             fileExtension: extensionString(for: extensionIds[i]),
             flags: EntryFlags(rawValue: flags[i]),
             volumeId: volumeIds[i]
         )
     }
 
-    /// Approximate in-memory footprint in bytes of all SoA buffers.
+    /// Approximate in-memory footprint in bytes of all compact SoA buffers (~42 B/entry).
     public var estimatedMemoryBytes: Int {
         let n = count
         return nameBytes.count
-            + foldedBytes.count
-            + n * (4 + 2 + 4 + 8 + 8 + 8 + 2 + 2 + 1)
+            + (n + 1) * 4
+            + n * (4 + 4 + 4 + 4 + 2 + 1 + 1)
+            + largeSizes.count * 24
     }
 
     /// Rebuilds the internal extension lookup dictionary after binary snapshot deserialization.
@@ -280,7 +321,7 @@ public final class FileIndexArena: @unchecked Sendable {
 
     /// Updates omission flags across all entries matching omitted directory/name patterns.
     public func applyOmissionPatterns(_ patterns: [String]) {
-        let lowerPatterns = patterns.map { $0.lowercased() }.filter { !$0.isEmpty }
+        let lowerPatterns = patterns.map { Array($0.lowercased().utf8) }.filter { !$0.isEmpty }
         let omittedBit = EntryFlags.isOmitted.rawValue
         guard !lowerPatterns.isEmpty else {
             for i in 0..<flags.count {
@@ -288,33 +329,36 @@ public final class FileIndexArena: @unchecked Sendable {
             }
             return
         }
-        // First mark direct matches, then propagate down parent chains
         var omittedDir = Array(repeating: false, count: count)
-        for i in 0..<count {
-            if (flags[i] & EntryFlags.isDeleted.rawValue) != 0 { continue }
-            let off = Int(nameOffsets[i])
-            let len = Int(nameLengths[i])
-            let nameLower = String(decoding: foldedBytes[off..<(off + len)], as: UTF8.self)
-            var isHit = false
-            for pat in lowerPatterns {
-                if nameLower == pat {
-                    isHit = true
-                    break
+        nameBytes.withUnsafeBufferPointer { nb in
+            for i in 0..<count {
+                if (flags[i] & EntryFlags.isDeleted.rawValue) != 0 { continue }
+                let off = Int(nameOffsets[i])
+                let len = Int(nameOffsets[i + 1] &- nameOffsets[i])
+                var isHit = false
+                for pat in lowerPatterns where pat.count == len {
+                    var eq = true
+                    for k in 0..<len {
+                        var b = nb[off + k]
+                        if b >= 65 && b <= 90 { b |= 32 }
+                        if b != pat[k] { eq = false; break }
+                    }
+                    if eq { isHit = true; break }
                 }
-            }
-            if !isHit {
-                let p = parentIds[i]
-                if p >= 0 && Int(p) < count && omittedDir[Int(p)] {
-                    isHit = true
+                if !isHit {
+                    let p = parentIds[i]
+                    if p >= 0 && Int(p) < count && omittedDir[Int(p)] {
+                        isHit = true
+                    }
                 }
-            }
-            if isHit {
-                flags[i] |= omittedBit
-                if (flags[i] & EntryFlags.isDirectory.rawValue) != 0 {
-                    omittedDir[i] = true
+                if isHit {
+                    flags[i] |= omittedBit
+                    if (flags[i] & EntryFlags.isDirectory.rawValue) != 0 {
+                        omittedDir[i] = true
+                    }
+                } else {
+                    flags[i] &= ~omittedBit
                 }
-            } else {
-                flags[i] &= ~omittedBit
             }
         }
     }

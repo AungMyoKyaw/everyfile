@@ -1,9 +1,9 @@
 import Foundation
 
 public struct EntryFlags: OptionSet, Sendable, Hashable {
-    public let rawValue: UInt16
+    public let rawValue: UInt8
 
-    public init(rawValue: UInt16) {
+    public init(rawValue: UInt8) {
         self.rawValue = rawValue
     }
 

@@ -19,14 +19,23 @@ public final class QueryEvaluator: Sendable {
     private struct ArenaRawView: @unchecked Sendable {
         let arena: FileIndexArena
         let nameBytes: UnsafeBufferPointer<UInt8>
-        let foldedBytes: UnsafeBufferPointer<UInt8>
         let nameOffsets: UnsafeBufferPointer<UInt32>
-        let nameLengths: UnsafeBufferPointer<UInt16>
-        let sizes: UnsafeBufferPointer<UInt64>
-        let datesModified: UnsafeBufferPointer<Int64>
-        let datesCreated: UnsafeBufferPointer<Int64>
+        let sizesCompact: UnsafeBufferPointer<UInt32>
+        let datesModified: UnsafeBufferPointer<UInt32>
+        let datesCreated: UnsafeBufferPointer<UInt32>
         let extensionIds: UnsafeBufferPointer<UInt16>
-        let flags: UnsafeBufferPointer<UInt16>
+        let flags: UnsafeBufferPointer<UInt8>
+
+        @inline(__always)
+        func nameLength(_ i: Int) -> Int {
+            Int(nameOffsets[i + 1] &- nameOffsets[i])
+        }
+
+        @inline(__always)
+        func fileSize(_ i: Int) -> UInt64 {
+            let s = sizesCompact[i]
+            return s == UInt32.max ? arena.size(of: i) : UInt64(s)
+        }
     }
 
     /// Reference-counted once outside the hot loop; owns pinned byte buffers so workers do zero ARC work.
@@ -103,6 +112,25 @@ public final class QueryEvaluator: Sendable {
         let deletedBit = EntryFlags.isDeleted.rawValue
         let omittedBit = EntryFlags.isOmitted.rawValue
 
+        // Fast path: empty browse query with a display limit avoids allocating/sorting millions of IDs
+        if case .all = node, let lim = limit, lim < count {
+            var quick: [UInt32] = []
+            quick.reserveCapacity(lim)
+            arena.flags.withUnsafeBufferPointer { flagBuf in
+                for i in 0..<count {
+                    let f = flagBuf[i]
+                    if (f & deletedBit) != 0 { continue }
+                    if !includeOmitted && (f & omittedBit) != 0 { continue }
+                    quick.append(UInt32(i))
+                    if quick.count >= lim { break }
+                }
+            }
+            sortMatches(&quick, arena: arena, sort: sort)
+            let elapsed = ContinuousClock.now - start
+            let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
+            return SearchResponse(matches: quick, totalIndexed: count, elapsedMilliseconds: ms)
+        }
+
         let workerCount = count >= 32_768 ? max(1, min(ProcessInfo.processInfo.activeProcessorCount, 12)) : 1
         let chunkSize = (count + workerCount - 1) / workerCount
 
@@ -115,26 +143,22 @@ public final class QueryEvaluator: Sendable {
                     let progView = ProgramRawView(ops: opsBuf, childIndices: childBuf, rootIndex: program.rootIndex)
 
                     arena.nameBytes.withUnsafeBufferPointer { nameBuf in
-                        arena.foldedBytes.withUnsafeBufferPointer { foldedBuf in
-                            arena.nameOffsets.withUnsafeBufferPointer { offsetBuf in
-                                arena.nameLengths.withUnsafeBufferPointer { lenBuf in
-                                    arena.sizes.withUnsafeBufferPointer { sizeBuf in
-                                        arena.datesModified.withUnsafeBufferPointer { dmBuf in
-                                            arena.datesCreated.withUnsafeBufferPointer { dcBuf in
-                                                arena.extensionIds.withUnsafeBufferPointer { extBuf in
-                                                    arena.flags.withUnsafeBufferPointer { flagBuf in
-                                                        let view = ArenaRawView(
-                                                            arena: arena,
-                                                            nameBytes: nameBuf,
-                                                            foldedBytes: foldedBuf,
-                                                            nameOffsets: offsetBuf,
-                                                            nameLengths: lenBuf,
-                                                            sizes: sizeBuf,
-                                                            datesModified: dmBuf,
-                                                            datesCreated: dcBuf,
-                                                            extensionIds: extBuf,
-                                                            flags: flagBuf
-                                                        )
+                        arena.nameOffsets.withUnsafeBufferPointer { offsetBuf in
+                            arena.sizesCompact.withUnsafeBufferPointer { sizeBuf in
+                                arena.datesModified.withUnsafeBufferPointer { dmBuf in
+                                    arena.datesCreated.withUnsafeBufferPointer { dcBuf in
+                                        arena.extensionIds.withUnsafeBufferPointer { extBuf in
+                                            arena.flags.withUnsafeBufferPointer { flagBuf in
+                                                let view = ArenaRawView(
+                                                    arena: arena,
+                                                    nameBytes: nameBuf,
+                                                    nameOffsets: offsetBuf,
+                                                    sizesCompact: sizeBuf,
+                                                    datesModified: dmBuf,
+                                                    datesCreated: dcBuf,
+                                                    extensionIds: extBuf,
+                                                    flags: flagBuf
+                                                )
 
                                                         if workerCount == 1 {
                                                             var local: [UInt32] = []
@@ -175,8 +199,6 @@ public final class QueryEvaluator: Sendable {
                                                                 partialResults.withLock { $0[worker] = local }
                                                             }
                                                         }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
@@ -365,16 +387,16 @@ public final class QueryEvaluator: Sendable {
             return ids.contains(view.extensionIds[i])
         case .size(let c, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
-            return c.matches(view.sizes[i])
+            return c.matches(view.fileSize(i))
         case .dateModified(let c, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
-            return c.matches(view.datesModified[i])
+            return c.matches(Int64(view.datesModified[i]))
         case .dateCreated(let c, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
-            return c.matches(view.datesCreated[i])
+            return c.matches(Int64(view.datesCreated[i]))
         case .length(let c, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
-            return c.matches(Int(view.nameLengths[i]))
+            return c.matches(view.nameLength(i))
         case .depth(let c, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
             return c.matches(view.arena.pathDepth(of: UInt32(i)))
@@ -392,7 +414,7 @@ public final class QueryEvaluator: Sendable {
                 needle: needle,
                 caseSensitive: caseSensitive,
                 flags: entryFlags,
-                fileSize: view.sizes[i]
+                fileSize: view.fileSize(i)
             )
         case .entryIdSet(let ids, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
@@ -418,30 +440,26 @@ public final class QueryEvaluator: Sendable {
         case .substring(let needle, let caseSensitive, let matchPath, let wholeWord, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
             if matchPath {
-                let p = view.arena.fullPath(of: UInt32(i))
-                var hay = caseSensitive ? p : p.lowercased()
+                var hay = view.arena.fullPath(of: UInt32(i))
                 return hay.withUTF8 { buf in
-                    Self.containsBytes(haystack: buf, needle: needle, wholeWord: wholeWord)
+                    Self.containsBytes(haystack: buf, needle: needle, caseSensitive: caseSensitive, wholeWord: wholeWord)
                 }
             } else {
                 let off = Int(view.nameOffsets[i])
-                let len = Int(view.nameLengths[i])
-                let fullBuf = caseSensitive ? view.nameBytes : view.foldedBytes
-                let slice = UnsafeBufferPointer(start: fullBuf.baseAddress?.advanced(by: off), count: len)
-                return Self.containsBytes(haystack: slice, needle: needle, wholeWord: wholeWord)
+                let len = view.nameLength(i)
+                let slice = UnsafeBufferPointer(start: view.nameBytes.baseAddress?.advanced(by: off), count: len)
+                return Self.containsBytes(haystack: slice, needle: needle, caseSensitive: caseSensitive, wholeWord: wholeWord)
             }
         case .wildcard(let pattern, let caseSensitive, let matchPath, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
             if matchPath {
-                let p = view.arena.fullPath(of: UInt32(i))
-                var hay = caseSensitive ? p : p.lowercased()
-                return hay.withUTF8 { Self.matchesWildcard(haystack: $0, pattern: pattern) }
+                var hay = view.arena.fullPath(of: UInt32(i))
+                return hay.withUTF8 { Self.matchesWildcard(haystack: $0, pattern: pattern, caseSensitive: caseSensitive) }
             } else {
                 let off = Int(view.nameOffsets[i])
-                let len = Int(view.nameLengths[i])
-                let fullBuf = caseSensitive ? view.nameBytes : view.foldedBytes
-                let slice = UnsafeBufferPointer(start: fullBuf.baseAddress?.advanced(by: off), count: len)
-                return Self.matchesWildcard(haystack: slice, pattern: pattern)
+                let len = view.nameLength(i)
+                let slice = UnsafeBufferPointer(start: view.nameBytes.baseAddress?.advanced(by: off), count: len)
+                return Self.matchesWildcard(haystack: slice, pattern: pattern, caseSensitive: caseSensitive)
             }
         case .regex(let rx, let matchPath, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
@@ -451,23 +469,28 @@ public final class QueryEvaluator: Sendable {
         case .fuzzy(let needle, let matchPath, let foldersOnly, let filesOnly):
             guard matchesKind(flags: view.flags[i], foldersOnly: foldersOnly, filesOnly: filesOnly) else { return false }
             if matchPath {
-                var hay = view.arena.fullPath(of: UInt32(i)).lowercased()
+                var hay = view.arena.fullPath(of: UInt32(i))
                 return hay.withUTF8 { Self.matchesFuzzy(haystack: $0, needle: needle) }
             } else {
                 let off = Int(view.nameOffsets[i])
-                let len = Int(view.nameLengths[i])
-                let slice = UnsafeBufferPointer(start: view.foldedBytes.baseAddress?.advanced(by: off), count: len)
+                let len = view.nameLength(i)
+                let slice = UnsafeBufferPointer(start: view.nameBytes.baseAddress?.advanced(by: off), count: len)
                 return Self.matchesFuzzy(haystack: slice, needle: needle)
             }
         }
     }
 
     @inline(__always)
-    private func matchesKind(flags: UInt16, foldersOnly: Bool, filesOnly: Bool) -> Bool {
+    private func matchesKind(flags: UInt8, foldersOnly: Bool, filesOnly: Bool) -> Bool {
         let isDir = (flags & EntryFlags.isDirectory.rawValue) != 0
         if foldersOnly && !isDir { return false }
         if filesOnly && isDir { return false }
         return true
+    }
+
+    @inline(__always)
+    private static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? (b | 32) : b
     }
 
     @inline(__always)
@@ -479,6 +502,7 @@ public final class QueryEvaluator: Sendable {
     private static func containsBytes(
         haystack: UnsafeBufferPointer<UInt8>,
         needle: UnsafeBufferPointer<UInt8>,
+        caseSensitive: Bool,
         wholeWord: Bool
     ) -> Bool {
         let nLen = needle.count
@@ -488,28 +512,44 @@ public final class QueryEvaluator: Sendable {
         let first = needle[0]
         let limit = hLen - nLen
 
-        var i = 0
-        while i <= limit {
-            if haystack[i] == first {
-                var j = 1
-                while j < nLen && haystack[i + j] == needle[j] {
-                    j += 1
+        if caseSensitive {
+            var i = 0
+            while i <= limit {
+                if haystack[i] == first {
+                    var j = 1
+                    while j < nLen && haystack[i + j] == needle[j] { j += 1 }
+                    if j == nLen {
+                        if !wholeWord { return true }
+                        let leftOk = (i == 0) || !isWordByte(haystack[i - 1])
+                        let rightOk = (i + nLen == hLen) || !isWordByte(haystack[i + nLen])
+                        if leftOk && rightOk { return true }
+                    }
                 }
-                if j == nLen {
-                    if !wholeWord { return true }
-                    let leftOk = (i == 0) || !isWordByte(haystack[i - 1])
-                    let rightOk = (i + nLen == hLen) || !isWordByte(haystack[i + nLen])
-                    if leftOk && rightOk { return true }
-                }
+                i += 1
             }
-            i += 1
+        } else {
+            var i = 0
+            while i <= limit {
+                if asciiLower(haystack[i]) == first {
+                    var j = 1
+                    while j < nLen && asciiLower(haystack[i + j]) == needle[j] { j += 1 }
+                    if j == nLen {
+                        if !wholeWord { return true }
+                        let leftOk = (i == 0) || !isWordByte(haystack[i - 1])
+                        let rightOk = (i + nLen == hLen) || !isWordByte(haystack[i + nLen])
+                        if leftOk && rightOk { return true }
+                    }
+                }
+                i += 1
+            }
         }
         return false
     }
 
     private static func matchesWildcard(
         haystack: UnsafeBufferPointer<UInt8>,
-        pattern: UnsafeBufferPointer<UInt8>
+        pattern: UnsafeBufferPointer<UInt8>,
+        caseSensitive: Bool
     ) -> Bool {
         var hi = 0
         var pi = 0
@@ -519,7 +559,8 @@ public final class QueryEvaluator: Sendable {
         let pLen = pattern.count
 
         while hi < hLen {
-            if pi < pLen && (pattern[pi] == 63 || pattern[pi] == haystack[hi]) {
+            let hb = caseSensitive ? haystack[hi] : asciiLower(haystack[hi])
+            if pi < pLen && (pattern[pi] == 63 || pattern[pi] == hb) {
                 hi += 1
                 pi += 1
             } else if pi < pLen && pattern[pi] == 42 {
@@ -548,7 +589,7 @@ public final class QueryEvaluator: Sendable {
         var ni = 0
         let nLen = needle.count
         for b in haystack {
-            if b == needle[ni] {
+            if asciiLower(b) == needle[ni] {
                 ni += 1
                 if ni == nLen { return true }
             }
@@ -561,58 +602,62 @@ public final class QueryEvaluator: Sendable {
         let asc = sort.ascending
         let foldersFirst = sort.foldersFirst
 
-        arena.foldedBytes.withUnsafeBufferPointer { fullFolded in
+        arena.nameBytes.withUnsafeBufferPointer { fullNames in
             arena.nameOffsets.withUnsafeBufferPointer { offsets in
-                arena.nameLengths.withUnsafeBufferPointer { lengths in
-                    arena.flags.withUnsafeBufferPointer { flags in
-                        arena.sizes.withUnsafeBufferPointer { sizes in
-                            arena.datesModified.withUnsafeBufferPointer { dms in
-                                arena.datesCreated.withUnsafeBufferPointer { dcs in
-                                    ids.sort { a, b in
-                                        let ia = Int(a)
-                                        let ib = Int(b)
-                                        if foldersFirst {
-                                            let da = (flags[ia] & dirBit) != 0
-                                            let db = (flags[ib] & dirBit) != 0
-                                            if da != db { return da }
-                                        }
-
-                                        let cmp: Int
-                                        switch sort.column {
-                                        case .name:
-                                            let ba = UnsafeBufferPointer(
-                                                start: fullFolded.baseAddress?.advanced(by: Int(offsets[ia])),
-                                                count: Int(lengths[ia])
-                                            )
-                                            let bb = UnsafeBufferPointer(
-                                                start: fullFolded.baseAddress?.advanced(by: Int(offsets[ib])),
-                                                count: Int(lengths[ib])
-                                            )
-                                            cmp = NaturalSort.compareUTF8(ba, bb)
-                                        case .size:
-                                            let sa = sizes[ia]
-                                            let sb = sizes[ib]
-                                            cmp = sa < sb ? -1 : (sa > sb ? 1 : 0)
-                                        case .dateModified:
-                                            let ma = dms[ia]
-                                            let mb = dms[ib]
-                                            cmp = ma < mb ? -1 : (ma > mb ? 1 : 0)
-                                        case .dateCreated:
-                                            let ca = dcs[ia]
-                                            let cb = dcs[ib]
-                                            cmp = ca < cb ? -1 : (ca > cb ? 1 : 0)
-                                        case .fileExtension:
-                                            let ea = arena.extensionString(for: arena.extensionIds[ia])
-                                            let eb = arena.extensionString(for: arena.extensionIds[ib])
-                                            cmp = ea < eb ? -1 : (ea > eb ? 1 : 0)
-                                        case .path:
-                                            let pa = arena.parentPath(of: a)
-                                            let pb = arena.parentPath(of: b)
-                                            cmp = pa < pb ? -1 : (pa > pb ? 1 : 0)
-                                        }
-
-                                        return asc ? (cmp < 0) : (cmp > 0)
+                arena.flags.withUnsafeBufferPointer { flags in
+                    arena.sizesCompact.withUnsafeBufferPointer { sizes in
+                        arena.datesModified.withUnsafeBufferPointer { dms in
+                            arena.datesCreated.withUnsafeBufferPointer { dcs in
+                                ids.sort { a, b in
+                                    let ia = Int(a)
+                                    let ib = Int(b)
+                                    if foldersFirst {
+                                        let da = (flags[ia] & dirBit) != 0
+                                        let db = (flags[ib] & dirBit) != 0
+                                        if da != db { return da }
                                     }
+
+                                    let cmp: Int
+                                    switch sort.column {
+                                    case .name:
+                                        let offA = Int(offsets[ia])
+                                        let lenA = Int(offsets[ia + 1] &- offsets[ia])
+                                        let offB = Int(offsets[ib])
+                                        let lenB = Int(offsets[ib + 1] &- offsets[ib])
+                                        let ba = UnsafeBufferPointer(
+                                            start: fullNames.baseAddress?.advanced(by: offA),
+                                            count: lenA
+                                        )
+                                        let bb = UnsafeBufferPointer(
+                                            start: fullNames.baseAddress?.advanced(by: offB),
+                                            count: lenB
+                                        )
+                                        cmp = NaturalSort.compareUTF8(ba, bb)
+                                    case .size:
+                                        let saRaw = sizes[ia]
+                                        let sbRaw = sizes[ib]
+                                        let sa = saRaw == UInt32.max ? arena.size(of: ia) : UInt64(saRaw)
+                                        let sb = sbRaw == UInt32.max ? arena.size(of: ib) : UInt64(sbRaw)
+                                        cmp = sa < sb ? -1 : (sa > sb ? 1 : 0)
+                                    case .dateModified:
+                                        let ma = dms[ia]
+                                        let mb = dms[ib]
+                                        cmp = ma < mb ? -1 : (ma > mb ? 1 : 0)
+                                    case .dateCreated:
+                                        let ca = dcs[ia]
+                                        let cb = dcs[ib]
+                                        cmp = ca < cb ? -1 : (ca > cb ? 1 : 0)
+                                    case .fileExtension:
+                                        let ea = arena.extensionString(for: arena.extensionIds[ia])
+                                        let eb = arena.extensionString(for: arena.extensionIds[ib])
+                                        cmp = ea < eb ? -1 : (ea > eb ? 1 : 0)
+                                    case .path:
+                                        let pa = arena.parentPath(of: a)
+                                        let pb = arena.parentPath(of: b)
+                                        cmp = pa < pb ? -1 : (pa > pb ? 1 : 0)
+                                    }
+
+                                    return asc ? (cmp < 0) : (cmp > 0)
                                 }
                             }
                         }
